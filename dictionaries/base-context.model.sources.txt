@@ -1,0 +1,10 @@
+# sha256 0239ad05f69b607fdf81c7467ab2a4f9cf43341f481c0b054793266a30077977
+# pairs 16acacadeda829172b268e2961638157d233ae2f1d653882a6f723e8871f4360
+aozora-text
+egov-all-xml
+fineweb2-jpn
+fineweb2-jpn-train
+ja-homophone-bench-wikipedia-train
+pydocs-ja
+rurema
+wikinews-ja

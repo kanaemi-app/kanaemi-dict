@@ -17,10 +17,10 @@
 https://github.com/kanaemi-app/kanaemi-dict/releases/latest/download/kanaemi-<名前>.zip
 ```
 
-zip には、辞書の `kanaemi-<名前>.tsv`、素材の表示の `NOTICE`、ライセンスの `LICENSE` が入っている。基本辞書の zip には、並べ替えのモデルの `ranking.model` も入っている。
+zip には、辞書の `kanaemi-<名前>.tsv`、素材の表示の `NOTICE`、ライセンスの `LICENSE` が入っている。基本辞書の zip には、並べ替えのモデルの `ranking.model` と、文脈補正の `ranking-context.model` も入っている。
 
 1. 辞書の `.tsv` を、Kanaemi の [設定のフォルダ](https://github.com/kanaemi-app/kanaemi/blob/main/docs/spec/settings-folder.md) の `dictionaries/` に置く。
-2. 基本辞書の `ranking.model` を、設定のフォルダに置く。モデルは、組になっている基本辞書と一緒に使う。基本辞書を新しくしたら、モデルも同じ zip のものに替える。
+2. 基本辞書の `ranking.model` と `ranking-context.model` を、設定のフォルダに置く。モデルは、組になっている基本辞書と一緒に使う。基本辞書を新しくしたら、モデルも同じ zip のものに替える。
 3. 追加辞書は、基本辞書の後ろに置く。`config.toml` の [辞書の一覧](https://github.com/kanaemi-app/kanaemi/blob/main/docs/spec/settings.md#辞書の一覧) に、基本辞書を先に書く。一覧を書かないと、辞書はファイル名の順に読まれ、追加辞書が基本辞書より先に来ることがある。
 
 ```toml
