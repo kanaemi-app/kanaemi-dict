@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use kanaemi_engine::{RankingModel, TextDictionary};
+use kanaemi_engine::{ContextModel, RankingModel, TextDictionary};
 use sha2::{Digest, Sha256};
 
 use crate::{Base, RejectedLines};
@@ -21,6 +21,7 @@ const BASE: &str = "base";
 const SOURCES_SUFFIX: &str = ".sources.txt";
 const DICTIONARY_EXTENSION: &str = ".tsv";
 const MODEL: &str = "base.model";
+const CONTEXT_MODEL: &str = "base-context.model";
 /// The license of the dictionaries and the model, kept beside them.
 const LICENSE: &str = "LICENSE";
 /// The catalog of the dictionaries, beside their folders.
@@ -46,6 +47,10 @@ pub enum DistError {
     Unpaired,
     #[error("{MODEL}: Kanaemi does not read it: {0}")]
     Model(kanaemi_engine::ModelError),
+    #[error("{CONTEXT_MODEL}: not trained for {MODEL}")]
+    ContextUnpaired,
+    #[error("{CONTEXT_MODEL}: Kanaemi does not read it: {0}")]
+    ContextModel(kanaemi_engine::ModelError),
     #[error("no notice for the source {0}")]
     NoNotice(String),
     #[error("no {BASE}{DICTIONARY_EXTENSION} to ship the others with")]
@@ -152,6 +157,9 @@ pub fn gather(dir: &Path, notices: &Path) -> Result<Vec<DistFile>, DistError> {
         let path = dir.join(name);
         std::fs::read(&path).map_err(|source| DistError::Io { path, source })
     };
+    if dir.join(CONTEXT_MODEL).exists() && !dir.join(MODEL).exists() {
+        return Err(DistError::ContextUnpaired);
+    }
     let license = read(LICENSE)?;
     let read_notice =
         |name: &str| std::fs::read_to_string(notices.join(format!("{name}.txt"))).ok();
@@ -200,12 +208,27 @@ pub fn gather(dir: &Path, notices: &Path) -> Result<Vec<DistFile>, DistError> {
                     if record.pairs.as_deref() != Some(sha256_hex(&bytes).as_str()) {
                         return Err(DistError::Unpaired);
                     }
-                    RankingModel::open(dir.join(MODEL)).map_err(DistError::Model)?;
+                    let parsed_model =
+                        RankingModel::open(dir.join(MODEL)).map_err(DistError::Model)?;
                     entry["model"] = serde_json::json!({
                         "format": model_format(&model),
                         "sha256": sha256_hex(&model),
                     });
                     sources.extend(record.sources);
+                    if dir.join(CONTEXT_MODEL).exists() {
+                        let context = read(CONTEXT_MODEL)?;
+                        let record = checked(CONTEXT_MODEL, &context, &read)?;
+                        let parsed = ContextModel::open(dir.join(CONTEXT_MODEL))
+                            .map_err(DistError::ContextModel)?;
+                        if record.pairs.as_deref() != Some(sha256_hex(&model).as_str())
+                            || !parsed.is_for(&parsed_model)
+                        {
+                            return Err(DistError::ContextUnpaired);
+                        }
+                        entry["context_model"] = serde_json::json!({"format":model_format(&context),"sha256":sha256_hex(&context)});
+                        sources.extend(record.sources);
+                        files.push((folder.join("ranking-context.model"), context));
+                    }
                     files.push((folder.join("ranking.model"), model));
                 }
                 base = Some((bytes.clone(), parsed));
@@ -424,6 +447,53 @@ mod tests {
             .find(|(path, _)| path == Path::new(name))
             .unwrap()
             .1
+    }
+
+    #[test]
+    fn a_context_model_ships_with_its_base_and_its_sources() {
+        let dir = scratch("context");
+        let base_model = model();
+        let path = dir.join("model");
+        std::fs::write(&path, &base_model).unwrap();
+        let parsed = RankingModel::open(&path).unwrap();
+        let context = kanaemi_engine::ContextModel::from_weights(&parsed, 10, vec![0.5; 1024])
+            .unwrap()
+            .to_bytes();
+        let kept = kept(
+            &dir,
+            &[
+                ("base.tsv", BASE.as_bytes(), None, &["aozora-text"]),
+                (
+                    "base.model",
+                    &base_model,
+                    Some(BASE.as_bytes()),
+                    &["wikipedia-ja"],
+                ),
+                (
+                    "base-context.model",
+                    &context,
+                    Some(&base_model),
+                    &["fineweb2-jpn"],
+                ),
+            ],
+        );
+        let notices = notices(&dir);
+        let files = gather(&kept, &notices).unwrap();
+        assert_eq!(file(&files, "base/ranking-context.model"), &context);
+        let catalog: serde_json::Value =
+            serde_json::from_slice(file(&files, "index.json")).unwrap();
+        assert_eq!(
+            catalog["dictionaries"][0]["context_model"]["sha256"],
+            sha256_hex(&context)
+        );
+        assert!(String::from_utf8_lossy(file(&files, "base/NOTICE")).contains("FineWeb-2"));
+        let wrong = model_file(10, &vec![0.75; 1024]);
+        std::fs::write(
+            kept.join("base-context.model.sources.txt"),
+            sources_file(&context, Some(&wrong), ["fineweb2-jpn"]),
+        )
+        .unwrap();
+        assert!(gather(&kept, &notices).is_err());
     }
 
     #[test]

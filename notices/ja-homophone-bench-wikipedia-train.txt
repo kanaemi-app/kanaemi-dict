@@ -1,0 +1,10 @@
+ja-homophone-bench（mtgto）・wikipedia-train.jsonl
+https://github.com/mtgto/ja-homophone-bench/tree/bbbfbda2dcf9071f33b67fb7650023d779f50b34
+https://github.com/mtgto/ja-homophone-bench/blob/bbbfbda2dcf9071f33b67fb7650023d779f50b34/data/wikipedia-train.jsonl
+
+日本語版Wikipediaの寄稿者による記事を mtgto 氏が選択・分割して作成した3,476文を使い、確定済みの文脈による並べ替えの補正を学習した。素材の文章はモデルに含まない。元の記事と版番号は各行の title と revision を参照。
+データは Creative Commons 表示-継承 4.0 国際（CC BY-SA 4.0）で公開されている。
+https://creativecommons.org/licenses/by-sa/4.0/
+https://github.com/mtgto/ja-homophone-bench/blob/bbbfbda2dcf9071f33b67fb7650023d779f50b34/LICENSE.md
+
+評価と改良のきっかけとなるデータセットと比較結果の公開に感謝する。

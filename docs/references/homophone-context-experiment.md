@@ -65,4 +65,4 @@ just homophone build/ja-homophone-bench build/homophone
 
 `report.json` は条件、検証用の比較、基準値、補正後の数値、入力と出力の SHA-256 を持つ。問題ごとの予測は `*-predictions.jsonl` に保存する。`ranking-context.model` は学習した基礎モデルとの照合情報を含む。補正ファイルだけを違う版の基礎モデルに使い回さない。
 
-データのライセンスは異字同訓が CC BY 4.0、Wikipedia が CC BY-SA 4.0。コマンドは元リポジトリの README と LICENSE を出力先へコピーし、Wikipedia の予測には `title` と `revision` を残す。データと生成物の配布時には [上流のライセンスと出典表示](https://github.com/mtgto/ja-homophone-bench/blob/main/LICENSE.md) に従う。データ・モデル・コーパスはこの変更にコミットしない。
+データのライセンスは異字同訓が CC BY 4.0、Wikipedia が CC BY-SA 4.0。コマンドは元リポジトリの README と LICENSE を出力先へコピーし、Wikipedia の予測には `title` と `revision` を残す。データと生成物の配布時には [上流のライセンスと出典表示](https://github.com/mtgto/ja-homophone-bench/blob/main/LICENSE.md) に従う。元の実験 PR にはデータ・モデル・コーパスをコミットしていない。正式配布用の補正は、別のリリース変更で `dictionaries/base-context.model` と出典記録にまとめる。
