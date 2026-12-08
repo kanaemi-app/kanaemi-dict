@@ -26,6 +26,7 @@ lint:
 # Run the Rust and script tests.
 test:
     cargo test --workspace
+    cargo test -p kanaemi-dict --example homophone
     deno test --allow-read --allow-write --allow-net=127.0.0.1 --allow-run=lbzip2
 
 # Fetch every source (or those named: aozora, law, wikinews, wikipedia, pydocs, rurema, fineweb) into build/raw;
@@ -149,3 +150,11 @@ test-sudachi:
 
 # Everything CI runs.
 ci: fmt-check lint test dist
+
+# Sample non-Wikipedia train, dev and eval documents for the context-residual experiment.
+homophone-sample corpus="build" output="build/homophone":
+    python3 scripts/homophone-sample.py "{{corpus}}" "{{output}}"
+
+# Train and evaluate a context residual, using an external ja-homophone-bench checkout and the sampled prose.
+homophone dataset output="build/homophone":
+    cargo run --release -p kanaemi-dict --example homophone -- "{{dataset}}" "{{output}}"
