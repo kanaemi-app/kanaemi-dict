@@ -9,6 +9,6 @@ license = "MIT"
 repository = "https://github.com/kanaemi-app/kanaemi-dict"
 
 [workspace.dependencies]
-kanaemi-core = { git = "https://github.com/kanaemi-app/kanaemi", branch = "main" }
-kanaemi-engine = { git = "https://github.com/kanaemi-app/kanaemi", branch = "main" }
-kanaemi-functions = { git = "https://github.com/kanaemi-app/kanaemi", branch = "main" }
+kanaemi-core = { git = "https://github.com/kanaemi-app/kanaemi", rev = "7ef25e073accde152f6b7cc39f9312a3c6be79b6" }
+kanaemi-engine = { git = "https://github.com/kanaemi-app/kanaemi", rev = "7ef25e073accde152f6b7cc39f9312a3c6be79b6" }
+kanaemi-functions = { git = "https://github.com/kanaemi-app/kanaemi", rev = "7ef25e073accde152f6b7cc39f9312a3c6be79b6" }
