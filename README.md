@@ -71,8 +71,9 @@ just additional-fetch          # 郵便番号データ、Mozc の記号・絵文
 just additional-docs           # 追加辞書ごとの文書を取り出す
 just additional                # 追加辞書を作る
 
-# 並べ替えのモデル
-just ranking                   # モデルを学習し、モデルなしとありで評価する（評価の仕方は docs/spec/evaluation.md）
+# 並べ替えのモデルと文脈補正
+just ranking                   # モデルと文脈補正を学習し、モデルなし・あり・補正ありで評価する（評価の仕方は docs/spec/evaluation.md）
+just ranking --context-only    # モデルはそのままに、文脈補正だけを学習し直す
 
 # 入れる
 just take                      # 作ったものを確かめて dictionaries/ に入れる
@@ -90,6 +91,7 @@ just check-readings            # MeCab の読みと食い違う項目を並べ�
 just wikidata                  # Wikidata の読み仮名を取得する
 just check-wikidata            # Wikidata の読み仮名と食い違う語を並べる
 just check-corrections         # 訂正の語のうち、もう何も変えない行を探す
+just homophone DATASET         # 文脈補正を、手元に置いた ja-homophone-bench の同音語の問題集で確かめる
 ```
 
 `just` だけを流すと、レシピの一覧が出る。コードを変えたら `just ci` を通す。

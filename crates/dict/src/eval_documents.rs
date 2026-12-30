@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::io::BufRead;
 use std::sync::Arc;
 
-use kanaemi_engine::{RankingModel, TextDictionary};
+use kanaemi_engine::{ContextModel, RankingModel, TextDictionary};
 use rayon::prelude::*;
 
 use crate::documents::each_document;
@@ -148,17 +148,26 @@ pub fn eval_documents(
     units: impl BufRead,
     docs: impl BufRead,
 ) -> Result<Vec<EvalDocument>, EvalDocumentsError> {
-    let mut eval = Vec::new();
+    split_documents(units, docs, Split::Eval)
+}
+
+/// [`eval_documents`] for the documents of `split`.
+pub fn split_documents(
+    units: impl BufRead,
+    docs: impl BufRead,
+    split: Split,
+) -> Result<Vec<EvalDocument>, EvalDocumentsError> {
+    let mut taken = Vec::new();
     each_document_with_units(
         units,
         docs,
-        |doc_id| split_of(doc_id) == Split::Eval,
+        |doc_id| split_of(doc_id) == split,
         |doc| {
-            eval.push(doc);
+            taken.push(doc);
             Ok::<_, EvalDocumentsError>(())
         },
     )?;
-    Ok(eval)
+    Ok(taken)
 }
 
 /// Calls `f` on each document `wanted` takes by its doc ID, in doc ID order,
@@ -390,14 +399,39 @@ impl Evaluation {
     }
 }
 
+/// The models an evaluation ranks with: none, the ranking model alone, or
+/// the ranking model with the context residual on top of it.
+#[derive(Clone, Copy, Default)]
+pub struct Models<'a> {
+    pub ranking: Option<&'a Arc<RankingModel>>,
+    pub context: Option<&'a Arc<ContextModel>>,
+}
+
+impl<'a> Models<'a> {
+    pub fn ranking(model: &'a Arc<RankingModel>) -> Self {
+        Self {
+            ranking: Some(model),
+            context: None,
+        }
+    }
+
+    pub fn with_context(model: &'a Arc<RankingModel>, context: &'a Arc<ContextModel>) -> Self {
+        Self {
+            ranking: Some(model),
+            context: Some(context),
+        }
+    }
+}
+
 /// Converts every document with engines reading `dictionaries` alone, in
-/// their order of priority, ranking with `model` when given, in parallel by
-/// chunks of documents, a few chunks per thread. Each chunk has its own
-/// engine, all sharing the parsed dictionaries and model. The units `agrees` takes are tallied apart too.
+/// their order of priority, ranking with `models`, in parallel by chunks of
+/// documents, a few chunks per thread. Each chunk has its own engine, all
+/// sharing the parsed dictionaries and models. The units `agrees` takes are
+/// tallied apart too.
 pub fn evaluate_documents(
     docs: &[EvalDocument],
     dictionaries: &[Arc<TextDictionary>],
-    model: Option<&Arc<RankingModel>>,
+    models: Models,
     agrees: &(dyn Fn(&Unit) -> bool + Sync),
 ) -> Evaluation {
     let chunk = docs.len().div_ceil(rayon::current_num_threads() * 4).max(1);
@@ -405,7 +439,8 @@ pub fn evaluate_documents(
         .par_chunks(chunk)
         .map(|chunk| {
             let mut field = engine_with(dictionaries);
-            field.set_model(model.cloned());
+            field.set_model(models.ranking.cloned());
+            field.set_context_model(models.context.cloned());
             let mut part = Evaluation::default();
             for doc in chunk {
                 let kind = doc.doc_id.split(':').next().unwrap_or_default();
@@ -999,7 +1034,7 @@ mod tests {
         let evaluation = evaluate_documents(
             std::slice::from_ref(&doc),
             std::slice::from_ref(&dictionary),
-            None,
+            Models::default(),
             &|_| false,
         );
 
@@ -1082,8 +1117,18 @@ mod tests {
             "{}かい\t{kanji}回\n{}ぼん\t{kanji}本\nさんぼん\t三本\n{kana}かい\t{kanji}回\n",
         );
 
-        let before = evaluate_documents(std::slice::from_ref(&doc), &[small], None, &|_| false);
-        let after = evaluate_documents(std::slice::from_ref(&doc), &[kana], None, &|_| false);
+        let before = evaluate_documents(
+            std::slice::from_ref(&doc),
+            &[small],
+            Models::default(),
+            &|_| false,
+        );
+        let after = evaluate_documents(
+            std::slice::from_ref(&doc),
+            &[kana],
+            Models::default(),
+            &|_| false,
+        );
 
         let score = |e: &Evaluation| {
             let s = e.kana.total();
@@ -1133,7 +1178,12 @@ mod tests {
             .build()
             .unwrap()
             .install(|| {
-                evaluate_documents(&docs, std::slice::from_ref(&dictionary), None, &|_| false)
+                evaluate_documents(
+                    &docs,
+                    std::slice::from_ref(&dictionary),
+                    Models::default(),
+                    &|_| false,
+                )
             });
 
         let mut alone: BTreeMap<String, Tallies> = BTreeMap::new();
@@ -1288,13 +1338,13 @@ mod model_tests {
         let without = evaluate_documents(
             std::slice::from_ref(&doc),
             std::slice::from_ref(&dictionary),
-            None,
+            Models::default(),
             &|_| false,
         );
         let with = evaluate_documents(
             &[doc],
             std::slice::from_ref(&dictionary),
-            Some(&model),
+            Models::ranking(&model),
             &|_| false,
         );
 

@@ -2,14 +2,14 @@
 //! softmax over each unit's candidates, and the weights written as Kanaemi's
 //! model file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use kanaemi_engine::{
-    CONTEXT_CHARS, CandidateFacts, Engine, HISTORY_LEN, MODEL_FORMAT_VERSION, RankingInput,
-    feature_indices,
+    CONTEXT_CHARS, CandidateFacts, ContextModel, Engine, HISTORY_LEN, MODEL_FORMAT_VERSION,
+    ModelError, RankingInput, RankingModel, context_feature_indices, feature_indices,
 };
 
 use crate::kana::is_hiragana;
@@ -21,12 +21,16 @@ use crate::{
 pub const MAX_BITS: u8 = 28;
 
 /// Training examples, flat: each is a unit's candidates, each candidate the
-/// indices of its features at [`MAX_BITS`], and which candidate is the unit's
-/// surface.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// indices of its features at [`MAX_BITS`] and the score it starts from
+/// before the weights, and which candidate is the unit's surface.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Examples {
     features: Vec<u32>,
     candidate_ends: Vec<u32>,
+    /// What each candidate scores before the weights learned here: 0 for a
+    /// model learned from nothing, the frozen base model's score for a
+    /// residual on top of it.
+    offsets: Vec<f32>,
     example_ends: Vec<u32>,
     correct: Vec<u32>,
 }
@@ -40,11 +44,30 @@ impl Examples {
         self.correct.is_empty()
     }
 
-    /// Adds an example. A feature every candidate has, as many times, adds
-    /// the same to every score and so neither ranks nor learns; it is not
-    /// kept, which leaves out most of the history features.
+    /// Adds an example whose candidates all start from 0. A feature every
+    /// candidate has, as many times, adds the same to every score and so
+    /// neither ranks nor learns; it is not kept, which leaves out most of
+    /// the history features.
     pub fn push(&mut self, candidates: impl IntoIterator<Item = Vec<u32>>, correct: usize) {
         let candidates: Vec<Vec<u32>> = candidates.into_iter().collect();
+        let offsets = vec![0.0; candidates.len()];
+        self.push_with_offsets(candidates, &offsets, correct);
+    }
+
+    /// [`Examples::push`] with each candidate starting from its offset.
+    ///
+    /// # Panics
+    ///
+    /// When there is not an offset per candidate.
+    pub fn push_with_offsets(
+        &mut self,
+        candidates: impl IntoIterator<Item = Vec<u32>>,
+        offsets: &[f32],
+        correct: usize,
+    ) {
+        let candidates: Vec<Vec<u32>> = candidates.into_iter().collect();
+        assert_eq!(candidates.len(), offsets.len(), "an offset per candidate");
+        self.offsets.extend_from_slice(offsets);
         let mut shared: HashMap<u32, usize> = HashMap::new();
         if let Some((first, rest)) = candidates.split_first() {
             for &f in first {
@@ -83,19 +106,25 @@ impl Examples {
         self.features.extend(other.features);
         self.candidate_ends
             .extend(other.candidate_ends.into_iter().map(|e| e + features));
+        self.offsets.extend(other.offsets);
         self.example_ends
             .extend(other.example_ends.into_iter().map(|e| e + candidates));
         self.correct.extend(other.correct);
     }
 
-    /// The candidates of the `i`th example, each the indices of its features.
-    pub fn candidates(&self, i: usize) -> impl Iterator<Item = &[u32]> {
+    /// The candidates of the `i`th example, from the first to one past the last.
+    fn candidate_range(&self, i: usize) -> std::ops::Range<usize> {
         let first = if i == 0 {
             0
         } else {
             self.example_ends[i - 1] as usize
         };
-        (first..self.example_ends[i] as usize).map(move |c| {
+        first..self.example_ends[i] as usize
+    }
+
+    /// The candidates of the `i`th example, each the indices of its features.
+    pub fn candidates(&self, i: usize) -> impl Iterator<Item = &[u32]> {
+        self.candidate_range(i).map(move |c| {
             let from = if c == 0 {
                 0
             } else {
@@ -105,29 +134,32 @@ impl Examples {
         })
     }
 
+    /// What each candidate of the `i`th example scores before the weights.
+    pub fn offsets(&self, i: usize) -> &[f32] {
+        &self.offsets[self.candidate_range(i)]
+    }
+
     /// Which candidate of the `i`th example is the unit's surface.
     pub fn correct(&self, i: usize) -> usize {
         self.correct[i] as usize
     }
 }
 
-/// The examples of a document read as one input field: each unit is typed as
-/// the evaluation types it, with the document's earlier units as the field's
-/// commits and the text before it as the field's committed text, and once
-/// more into an empty field. A unit is also typed in the
-/// [other ways](other_typings) it may be, and by the [readings](other_readings)
-/// of its surface in `others`. Typings with a single candidate or
-/// without the unit's surface among the candidates teach nothing and are left
-/// out.
-pub fn examples_of_document(
+/// Calls `typing` with each typing of each unit of a document read as one
+/// input field: the unit typed as the evaluation types it, and in the
+/// [other ways](other_typings) it may be and by the [readings](other_readings)
+/// of its surface in `others`, each with its candidates and with the
+/// document's earlier units as the field's commits and the text before it
+/// as the field's committed text.
+fn each_typing(
     engine: &Engine,
     units: &[Unit],
     text: &str,
     others: &OtherReadings,
-) -> Examples {
+    mut typing: impl FnMut(&Query, &[CandidateFacts], &[(String, String)], &str),
+) {
     let chars: Vec<char> = text.chars().collect();
     let mut history: Vec<(String, String)> = Vec::new();
-    let mut examples = Examples::default();
     for unit in units {
         let query = query_of(unit);
         let end = unit.position.min(chars.len());
@@ -139,12 +171,13 @@ pub fn examples_of_document(
             .chain(other_readings(unit, others))
         {
             let candidates = engine.candidate_facts(&other.reading, other.okurigana.as_deref());
-            push_typing(&mut examples, &other, &candidates, &history, &context);
+            typing(&other, &candidates, &history, &context);
         }
         let candidates = engine.candidate_facts(&query.reading, query.okurigana.as_deref());
-        let correct = push_typing(&mut examples, &query, &candidates, &history, &context);
+        typing(&query, &candidates, &history, &context);
         // Kanaemi records a commit as its candidate's own pair: a numeric
         // candidate as its numeric item.
+        let correct = candidates.iter().position(|c| c.surface == query.expected);
         let commit = match correct.map(|c| candidates[c].recorded(&query.reading)) {
             Some((reading, surface)) => (reading.to_owned(), surface.to_owned()),
             None => (query.reading.clone(), query.expected.clone()),
@@ -154,7 +187,187 @@ pub fn examples_of_document(
             history.remove(0);
         }
     }
+}
+
+/// Where a typing's surface is among its candidates, when they teach
+/// anything: a typing with a single candidate or without the surface among
+/// them does not.
+fn teaching(query: &Query, candidates: &[CandidateFacts]) -> Option<usize> {
+    let correct = candidates
+        .iter()
+        .position(|c| c.surface == query.expected)?;
+    (candidates.len() > 1).then_some(correct)
+}
+
+/// The examples of a document read as one input field: each typing of each
+/// unit (see [`each_typing`]) into the field, and once more into an empty
+/// field. Typings that teach nothing are left out.
+pub fn examples_of_document(
+    engine: &Engine,
+    units: &[Unit],
+    text: &str,
+    others: &OtherReadings,
+) -> Examples {
+    let mut examples = Examples::default();
+    each_typing(
+        engine,
+        units,
+        text,
+        others,
+        |query, candidates, history, context| {
+            if let Some(correct) = teaching(query, candidates) {
+                for (history, context) in [(history, context), (&[][..], "")] {
+                    let input = RankingInput {
+                        reading: &query.reading,
+                        history,
+                        context,
+                    };
+                    examples.push(
+                        candidates.iter().map(|c| {
+                            feature_indices(&input, c, MAX_BITS)
+                                .into_iter()
+                                .map(|f| f as u32)
+                                .collect()
+                        }),
+                        correct,
+                    );
+                }
+            }
+        },
+    );
     examples
+}
+
+/// The examples of a document for the context residual on top of the frozen
+/// `base`: each typing of each unit (see [`each_typing`]) into the field,
+/// its candidates starting from what the base scores them and having the
+/// residual's features at `bits`. Nothing is typed into an empty field, which
+/// has no context for the residual to see. Typings that teach nothing are
+/// left out.
+pub fn residual_examples_of_document(
+    engine: &Engine,
+    base: &BaseScores,
+    units: &[Unit],
+    text: &str,
+    others: &OtherReadings,
+    bits: u8,
+) -> Examples {
+    let mut examples = Examples::default();
+    each_typing(
+        engine,
+        units,
+        text,
+        others,
+        |query, candidates, history, context| {
+            if context.is_empty() {
+                return;
+            }
+            if let Some(correct) = teaching(query, candidates) {
+                let input = RankingInput {
+                    reading: &query.reading,
+                    history,
+                    context,
+                };
+                let offsets: Vec<f32> = candidates
+                    .iter()
+                    .map(|c| base.score_candidate(&input, c))
+                    .collect();
+                examples.push_with_offsets(
+                    candidates.iter().map(|c| residual_indices(&input, c, bits)),
+                    &offsets,
+                    correct,
+                );
+            }
+        },
+    );
+    examples
+}
+
+/// Where the residual's weights of `candidate` are, among `2^bits`: what
+/// Kanaemi scores it by and training learns.
+pub fn residual_indices(input: &RankingInput, candidate: &CandidateFacts, bits: u8) -> Vec<u32> {
+    context_feature_indices(input.context, candidate.recorded(input.reading).1, bits)
+        .into_iter()
+        .map(|i| i as u32)
+        .collect()
+}
+
+/// The weights of a base model file as Kanaemi scores with them, for the
+/// scores a residual starts from.
+pub struct BaseScores {
+    bits: u8,
+    weights: Vec<f32>,
+}
+
+impl BaseScores {
+    /// The weights of the model file at `path`, as [`model_file`] writes them.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let malformed = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
+        if bytes.len() < 32 || &bytes[..8] != MODEL_MAGIC {
+            return Err(malformed("not a model file"));
+        }
+        if bytes[8..12] != MODEL_FORMAT_VERSION.to_le_bytes() {
+            return Err(malformed("a model file of another format"));
+        }
+        let bits = bytes[12];
+        if !(10..=MAX_BITS).contains(&bits) || bytes[13] != MODEL_I8 {
+            return Err(malformed("not a model file of byte weights"));
+        }
+        let scale = f32::from_le_bytes(bytes[16..20].try_into().expect("4 bytes"));
+        let body = &bytes[32..];
+        if body.len() != 1 << bits {
+            return Err(malformed("the weights are not 2^bits long"));
+        }
+        Ok(Self {
+            bits,
+            weights: body.iter().map(|&w| f32::from(w as i8) * scale).collect(),
+        })
+    }
+
+    /// What the base scores `candidate`: the sum of the weights of its
+    /// features, in the order Kanaemi sums them.
+    pub fn score_candidate(&self, input: &RankingInput, candidate: &CandidateFacts) -> f32 {
+        feature_indices(input, candidate, self.bits)
+            .into_iter()
+            .map(|i| self.weights[i])
+            .sum()
+    }
+}
+
+/// The strength of the residual chosen by the dev documents: of the
+/// strengths tried, each with the units each kind of source gets first, the
+/// one that gets the most units first in all while no kind gets fewer than
+/// with the `base` alone; none, when every strength loses some kind or gains
+/// nothing. A residual that helps one kind of text at the cost of another is
+/// not shipped.
+pub fn choose_strength(
+    base: &BTreeMap<String, u64>,
+    tried: &[(f32, BTreeMap<String, u64>)],
+) -> Option<f32> {
+    let total = |firsts: &BTreeMap<String, u64>| firsts.values().sum::<u64>();
+    tried
+        .iter()
+        .filter(|(_, firsts)| {
+            base.iter()
+                .all(|(kind, &first)| firsts.get(kind).copied().unwrap_or(0) >= first)
+        })
+        .filter(|(_, firsts)| total(firsts) > total(base))
+        .max_by(|a, b| total(&a.1).cmp(&total(&b.1)))
+        .map(|(strength, _)| *strength)
+}
+
+/// Kanaemi's context model file of the residual `weights`, `2^bits` of
+/// them, each times `strength`, paired with the `base` they were learned on
+/// top of.
+pub fn context_model_file(
+    base: &RankingModel,
+    bits: u8,
+    weights: &[f32],
+    strength: f32,
+) -> Result<Vec<u8>, ModelError> {
+    let weights = weights.iter().map(|w| w * strength).collect();
+    Ok(ContextModel::from_weights(base, bits, weights)?.to_bytes())
 }
 
 /// The units of a document a typist types one by one: each word joined with
@@ -207,38 +420,6 @@ pub fn turn_of(doc_id: &str, count: usize) -> usize {
         return 0;
     }
     (xxhash_rust::xxh3::xxh3_64(doc_id.as_bytes()) % count as u64) as usize
-}
-
-/// Adds the examples of `query` typed into the field with `history` and
-/// `context`, and into an empty field, when its `candidates` teach anything;
-/// gives where its expected surface is among them.
-fn push_typing(
-    examples: &mut Examples,
-    query: &Query,
-    candidates: &[CandidateFacts],
-    history: &[(String, String)],
-    context: &str,
-) -> Option<usize> {
-    let correct = candidates.iter().position(|c| c.surface == query.expected);
-    if let (Some(correct), true) = (correct, candidates.len() > 1) {
-        for (history, context) in [(history, context), (&[][..], "")] {
-            let input = RankingInput {
-                reading: &query.reading,
-                history,
-                context,
-            };
-            examples.push(
-                candidates.iter().map(|c| {
-                    feature_indices(&input, c, MAX_BITS)
-                        .into_iter()
-                        .map(|f| f as u32)
-                        .collect()
-                }),
-                correct,
-            );
-        }
-    }
-    correct
 }
 
 /// The other ways a unit may be typed. A conjugating unit, typed with the
@@ -365,9 +546,11 @@ impl ExampleFile {
     /// Appends `examples` as a block.
     pub fn push(&mut self, examples: &Examples) -> io::Result<()> {
         let mut bytes = Vec::new();
+        let offsets: Vec<u32> = examples.offsets.iter().map(|o| o.to_bits()).collect();
         for array in [
             &examples.features,
             &examples.candidate_ends,
+            &offsets,
             &examples.example_ends,
             &examples.correct,
         ] {
@@ -432,6 +615,7 @@ impl Blocks for ExampleFile {
         Ok(Examples {
             features: array()?,
             candidate_ends: array()?,
+            offsets: array()?.into_iter().map(f32::from_bits).collect(),
             example_ends: array()?,
             correct: array()?,
         })
@@ -451,10 +635,19 @@ fn shuffled(n: usize) -> Vec<usize> {
 }
 
 /// Weights at `bits` that rank each example's surface first, by `epochs` of
-/// AdaGrad on the softmax loss over its candidates. Each epoch takes the
-/// blocks in a fixed shuffled order and the examples of each block likewise,
-/// loading one block at a time.
-pub fn train(blocks: &impl Blocks, bits: u8, epochs: usize, rate: f32) -> io::Result<Vec<f32>> {
+/// AdaGrad on the softmax loss over its candidates, each scored from its
+/// offset. Each epoch takes the blocks in a fixed shuffled order and the
+/// examples of each block likewise, loading one block at a time. `ridge`
+/// pulls a weight toward 0 by that share of it each time it is updated,
+/// which keeps a feature seen a few times from a large weight; 0 leaves the
+/// weights to the examples.
+pub fn train(
+    blocks: &impl Blocks,
+    bits: u8,
+    epochs: usize,
+    rate: f32,
+    ridge: f32,
+) -> io::Result<Vec<f32>> {
     let mask = (1u32 << bits) - 1;
     let mut weights = vec![0f32; 1 << bits];
     let mut squares = vec![0f32; 1 << bits];
@@ -465,7 +658,13 @@ pub fn train(blocks: &impl Blocks, bits: u8, epochs: usize, rate: f32) -> io::Re
                 let correct = examples.correct(i);
                 let scores: Vec<f32> = examples
                     .candidates(i)
-                    .map(|fs| fs.iter().map(|&f| weights[(f & mask) as usize]).sum())
+                    .zip(examples.offsets(i))
+                    .map(|(fs, offset)| {
+                        offset
+                            + fs.iter()
+                                .map(|&f| weights[(f & mask) as usize])
+                                .sum::<f32>()
+                    })
                     .collect();
                 let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let exps: Vec<f32> = scores.iter().map(|s| (s - top).exp()).collect();
@@ -481,7 +680,8 @@ pub fn train(blocks: &impl Blocks, bits: u8, epochs: usize, rate: f32) -> io::Re
                 gradients.sort_unstable_by_key(|&(at, _)| at);
                 for run in gradients.chunk_by(|a, b| a.0 == b.0) {
                     let at = run[0].0;
-                    let gradient: f32 = run.iter().map(|&(_, g)| g).sum();
+                    let gradient: f32 =
+                        run.iter().map(|&(_, g)| g).sum::<f32>() + ridge * weights[at];
                     if gradient.abs() < 1e-6 {
                         continue;
                     }
@@ -524,10 +724,10 @@ pub fn model_file(bits: u8, weights: &[f32]) -> Vec<u8> {
 mod tests {
     use std::sync::Arc;
 
-    use kanaemi_engine::{RankingModel, TextDictionary};
+    use kanaemi_engine::{Score, TextDictionary};
 
     use super::*;
-    use crate::{Numeric, engine, engine_with};
+    use crate::{Field, Numeric, engine, engine_with};
 
     fn unit(position: usize, reading: &str, surface: &str) -> Unit {
         Unit {
@@ -898,8 +1098,8 @@ mod tests {
         file.push(&examples).unwrap();
 
         assert_eq!(
-            train(&file, 10, 3, 0.5).unwrap(),
-            train(&examples, 10, 3, 0.5).unwrap()
+            train(&file, 10, 3, 0.5, 0.0).unwrap(),
+            train(&examples, 10, 3, 0.5, 0.0).unwrap()
         );
     }
 
@@ -909,7 +1109,7 @@ mod tests {
         examples.push([vec![1, 9], vec![2, 9]], 0);
         examples.push([vec![2, 8], vec![1, 8]], 1);
 
-        let weights = train(&examples, 10, 5, 0.5).unwrap();
+        let weights = train(&examples, 10, 5, 0.5, 0.0).unwrap();
 
         assert!(weights[1] > weights[2]);
     }
@@ -919,7 +1119,7 @@ mod tests {
         let mut examples = Examples::default();
         examples.push([vec![1, 7], vec![2, 7]], 0);
 
-        let weights = train(&examples, 10, 3, 0.5).unwrap();
+        let weights = train(&examples, 10, 3, 0.5, 0.0).unwrap();
 
         assert_eq!(weights[7], 0.0);
     }
@@ -940,6 +1140,242 @@ mod tests {
         );
         assert_eq!(bytes[32..35], [32, (-127i8) as u8, 64]);
         assert_eq!(bytes.len(), 32 + (1 << 10));
+    }
+
+    #[test]
+    fn an_example_keeps_the_offset_each_candidate_starts_from() {
+        let mut examples = Examples::default();
+        examples.push_with_offsets([vec![1], vec![2]], &[0.5, -1.5], 0);
+        examples.push([vec![3], vec![4]], 1);
+
+        assert_eq!(examples.offsets(0), [0.5, -1.5]);
+        assert_eq!(
+            examples.offsets(1),
+            [0.0, 0.0],
+            "an example pushed without offsets starts at 0"
+        );
+        let mut appended = Examples::default();
+        appended.push_with_offsets([vec![5], vec![6]], &[2.0, 0.0], 0);
+        examples.append(appended);
+        assert_eq!(examples.offsets(2), [2.0, 0.0]);
+    }
+
+    #[test]
+    fn an_example_file_keeps_the_offsets() {
+        let path = scratch_file("offsets");
+        let mut examples = Examples::default();
+        examples.push_with_offsets([vec![1], vec![2, 3]], &[0.25, -2.0], 1);
+        let mut file = ExampleFile::create(&path).unwrap();
+        file.push(&examples).unwrap();
+
+        assert_eq!(file.load(0).unwrap(), examples);
+    }
+
+    #[test]
+    fn training_starts_each_candidate_at_its_offset() {
+        let mut led = Examples::default();
+        led.push_with_offsets([vec![1], vec![2]], &[0.0, 3.0], 0);
+        let weights = train(&led, 10, 20, 0.5, 0.0).unwrap();
+        assert!(
+            weights[1] > weights[2],
+            "the wrong candidate led by its offset, so the weights make it up"
+        );
+
+        let mut won = Examples::default();
+        won.push_with_offsets([vec![1], vec![2]], &[30.0, 0.0], 0);
+        let weights = train(&won, 10, 3, 0.5, 0.0).unwrap();
+        assert_eq!(
+            (weights[1], weights[2]),
+            (0.0, 0.0),
+            "the surface led by far already, so there was nothing to learn"
+        );
+    }
+
+    #[test]
+    fn a_ridge_pulls_the_weights_toward_zero() {
+        let mut examples = Examples::default();
+        examples.push([vec![1], vec![2]], 0);
+
+        let plain = train(&examples, 10, 5, 0.5, 0.0).unwrap();
+        let ridged = train(&examples, 10, 5, 0.5, 0.5).unwrap();
+
+        assert!(
+            ridged[1] > 0.0 && ridged[1] < plain[1],
+            "{ridged:?} {plain:?}"
+        );
+    }
+
+    #[test]
+    fn a_ridge_pulls_a_weight_seen_in_an_example_the_offsets_decide_too() {
+        let mut once = Examples::default();
+        once.push([vec![1], vec![2]], 0);
+        let mut twice = once.clone();
+        twice.push_with_offsets([vec![1], vec![2]], &[30.0, 0.0], 0);
+
+        let once = train(&once, 10, 1, 0.5, 0.1).unwrap();
+        let twice = train(&twice, 10, 1, 0.5, 0.1).unwrap();
+
+        assert!(
+            twice[1] > 0.0 && twice[1] < once[1],
+            "the second example has nothing to learn, but the ridge still pulls: {twice:?} {once:?}"
+        );
+    }
+
+    fn index_at(feature: &str, bits: u8) -> usize {
+        (xxhash_rust::xxh3::xxh3_64(feature.as_bytes()) & ((1 << bits) - 1)) as usize
+    }
+
+    /// A model file of `2^10` weights, the features named having `weights`.
+    fn small_model(weights: &[(&str, f32)]) -> Vec<u8> {
+        let mut all = vec![0.0f32; 1 << 10];
+        for (feature, weight) in weights {
+            all[index_at(feature, 10)] = *weight;
+        }
+        model_file(10, &all)
+    }
+
+    #[test]
+    fn the_base_scores_a_candidate_as_kanaemi_reads_the_model_file() {
+        let path = scratch_file("base-scores");
+        std::fs::write(
+            &path,
+            small_model(&[
+                ("s\u{1f}漢", 2.0),
+                ("a\u{1f}の\u{1f}漢", -0.75),
+                ("s\u{1f}缶", -1.0),
+            ]),
+        )
+        .unwrap();
+        let base = BaseScores::open(&path).unwrap();
+        let model = Arc::new(RankingModel::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let mut engine = engine_of("かん\t缶\t\t5\nかん\t漢\t\t10\n");
+        engine.set_model(Some(model));
+        engine.type_text("今日の");
+        let input = RankingInput {
+            reading: "かん",
+            history: &[],
+            context: "今日の",
+        };
+
+        let explained = engine.explain("かん", None).candidates;
+
+        assert_eq!(explained.len(), 2);
+        for candidate in explained {
+            let Score::Model { total, .. } = candidate.score else {
+                panic!("the engine scores with the model");
+            };
+            assert_eq!(
+                base.score_candidate(&input, &candidate.facts),
+                total,
+                "{}",
+                candidate.facts.surface
+            );
+            assert_ne!(total, 0.0, "{}", candidate.facts.surface);
+        }
+    }
+
+    #[test]
+    fn residual_examples_are_the_typings_into_the_field_with_the_base_scores() {
+        let path = scratch_file("residual-base");
+        std::fs::write(&path, small_model(&[("s\u{1f}漢", 2.0)])).unwrap();
+        let base = BaseScores::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let engine = engine_of("かん\t缶\t\t5\nかん\t漢\t\t10\nてがみ\t手紙\t\t1\n");
+        let units = [
+            unit(2, "かん", "漢"),
+            unit(4, "てがみ", "手紙"),
+            unit(7, "かん", "漢"),
+        ];
+
+        let examples = residual_examples_of_document(
+            &engine,
+            &base,
+            &units,
+            "この漢と手紙と漢",
+            &OtherReadings::default(),
+            22,
+        );
+
+        assert_eq!(
+            examples.len(),
+            2,
+            "手紙 has no rival, and nothing is typed into an empty field"
+        );
+        let candidates = engine.candidate_facts("かん", None);
+        let input = RankingInput {
+            reading: "かん",
+            history: &[],
+            context: "この",
+        };
+        let offsets: Vec<f32> = candidates
+            .iter()
+            .map(|c| base.score_candidate(&input, c))
+            .collect();
+        assert_eq!(examples.offsets(0), offsets);
+        assert!(offsets.iter().any(|&o| o != 0.0));
+        assert_eq!(
+            examples.correct(0),
+            candidates.iter().position(|c| c.surface == "漢").unwrap()
+        );
+        for (features, candidate) in examples.candidates(0).zip(&candidates) {
+            let expected: Vec<u32> = context_feature_indices("この", &candidate.surface, 22)
+                .into_iter()
+                .map(|i| i as u32)
+                .collect();
+            assert_eq!(features, expected, "{}", candidate.surface);
+        }
+        let later = examples.candidates(1).next().unwrap();
+        assert!(
+            later.contains(&(index_at("s6|の漢と手紙と\u{1f}缶", 22) as u32))
+                || later.contains(&(index_at("s6|の漢と手紙と\u{1f}漢", 22) as u32)),
+            "the second 漢 is typed after the text before it"
+        );
+    }
+
+    #[test]
+    fn the_strength_chosen_gets_the_most_units_first_without_losing_any_kind() {
+        let kinds = |aozora: u64, wikipedia: u64| {
+            std::collections::BTreeMap::from([
+                ("aozora".to_owned(), aozora),
+                ("wikipedia".to_owned(), wikipedia),
+            ])
+        };
+        let base = kinds(100, 200);
+
+        let tried = [
+            (0.5, kinds(101, 205)),
+            (1.0, kinds(99, 215)),
+            (2.0, kinds(100, 207)),
+        ];
+        assert_eq!(choose_strength(&base, &tried), Some(2.0));
+
+        assert_eq!(
+            choose_strength(&base, &[(0.5, kinds(99, 250))]),
+            None,
+            "aozora loses"
+        );
+        assert_eq!(
+            choose_strength(&base, &[(0.5, kinds(100, 200))]),
+            None,
+            "nothing is gained"
+        );
+    }
+
+    #[test]
+    fn the_context_model_file_pairs_with_its_base_and_scales_the_weights_by_the_strength() {
+        let path = scratch_file("context-model");
+        std::fs::write(&path, small_model(&[("s\u{1f}漢", 1.0)])).unwrap();
+        let base = RankingModel::open(&path).unwrap();
+
+        let bytes = context_model_file(&base, 10, &vec![0.5; 1 << 10], 2.0).unwrap();
+
+        std::fs::write(&path, &bytes).unwrap();
+        let context = ContextModel::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(context.is_for(&base));
+        let features = context_feature_indices("漢", "漢", 10).len();
+        assert_eq!(context.score("漢", "漢"), features as f32);
     }
 
     #[test]

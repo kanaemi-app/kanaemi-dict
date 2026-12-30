@@ -98,11 +98,14 @@ additional *names:
     cargo run --release -p kanaemi-dict -- additional {{names}}
 
 # Train the ranking model into build/dictionaries/base.model on the candidates of build/dictionaries/base-train.tsv,
-# paired with build/dictionaries/base.tsv (build it first), and measure the eval documents without and with it,
-# writing the tables of `just evaluate` with it as build/ranking-*.tsv, and again with every additional dictionary of
-# build/dictionaries/train/ after the base (`just additional --train-only` first), writing build/ranking-with*.tsv.
-ranking:
-    cargo run --release -p kanaemi-dict -- ranking
+# paired with build/dictionaries/base.tsv (build it first), or keep the one there with `--context-only`; train the
+# context residual on top of it into build/dictionaries/base-context.model, choosing its strength by the dev documents
+# (build/ranking-context-strengths.tsv); and measure the eval documents without the model, with it and with the
+# residual too, writing the tables of `just evaluate` with the model as build/ranking-*.tsv and with the residual as
+# build/ranking-context-*.tsv, and again with every additional dictionary of build/dictionaries/train/ after the base
+# (`just additional --train-only` first), writing build/ranking-with*.tsv and build/ranking-context-with*.tsv.
+ranking *flags:
+    cargo run --release -p kanaemi-dict -- ranking {{flags}}
 
 # Put the dictionaries and the model of build/dictionaries/ into dictionaries/, once they check as they would ship.
 take:
@@ -151,10 +154,8 @@ test-sudachi:
 # Everything CI runs.
 ci: fmt-check lint test dist
 
-# Sample non-Wikipedia train, dev and eval documents for the context-residual experiment.
-homophone-sample corpus="build" output="build/homophone":
-    python3 scripts/homophone-sample.py "{{corpus}}" "{{output}}"
-
-# Train and evaluate a context residual, using an external ja-homophone-bench checkout and the sampled prose.
-homophone dataset output="build/homophone":
-    cargo run --release -p kanaemi-dict --example homophone -- "{{dataset}}" "{{output}}"
+# Measure the context residual CONTEXT (dictionaries/base-context.model unless given) of the base dictionary and model
+# of dictionaries/ on the ijidokun and wikipedia questions of DATASET, a checkout of ja-homophone-bench, and on the
+# words of evaluation/words.tsv with text before them, writing report.json and the predictions into OUTPUT.
+homophone dataset output="build/homophone" context="dictionaries/base-context.model":
+    cargo run --release -p kanaemi-dict --example homophone -- "{{dataset}}" "{{output}}" "{{context}}"

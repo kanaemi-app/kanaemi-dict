@@ -7,9 +7,10 @@ use std::fmt::Write as _;
 use std::io::BufRead;
 use std::sync::Arc;
 
-use kanaemi_engine::{RankingModel, TextDictionary, terminal_ending};
+use kanaemi_engine::{TextDictionary, terminal_ending};
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::Models;
 use crate::dictionary::UNIDIC_UNSEEN;
 use crate::evaluation::{Field, engine_with, offered};
 use crate::kana::{hiragana_to_katakana, is_kanji};
@@ -108,14 +109,15 @@ pub fn check_word(field: &mut impl Field, case: &WordCase) -> WordResult {
 }
 
 /// Converts every case with an engine reading `dictionaries` in their order
-/// of priority, ranking with `model` when given.
+/// of priority, ranking with `models`.
 pub fn check_words(
     cases: &[WordCase],
     dictionaries: &[Arc<TextDictionary>],
-    model: Option<&Arc<RankingModel>>,
+    models: Models,
 ) -> Vec<WordResult> {
     let mut engine = engine_with(dictionaries);
-    engine.set_model(model.cloned());
+    engine.set_model(models.ranking.cloned());
+    engine.set_context_model(models.context.cloned());
     cases.iter().map(|c| check_word(&mut engine, c)).collect()
 }
 
@@ -646,7 +648,7 @@ mod tests {
             case("熟字訓", "", "いなか", None, &["田舎"]),
         ];
 
-        let results = check_words(&cases, &[Arc::new(dictionary)], None);
+        let results = check_words(&cases, &[Arc::new(dictionary)], Models::default());
 
         let ranks: Vec<_> = results.iter().map(|r| r.rank).collect();
         assert_eq!(ranks, [Some(1), Some(1), None]);
@@ -661,7 +663,11 @@ mod tests {
             case("熟字訓", "", "いなか", None, &["田舎"]),
         ];
 
-        let results = check_words(&cases, &[Arc::new(base), Arc::new(person)], None);
+        let results = check_words(
+            &cases,
+            &[Arc::new(base), Arc::new(person)],
+            Models::default(),
+        );
 
         let ranks: Vec<_> = results.iter().map(|r| r.rank).collect();
         assert_eq!(ranks, [Some(1), Some(1)]);
