@@ -286,7 +286,7 @@ pub fn residual_examples_of_document(
 /// Where the residual's weights of `candidate` are, among `2^bits`: what
 /// Kanaemi scores it by and training learns.
 pub fn residual_indices(input: &RankingInput, candidate: &CandidateFacts, bits: u8) -> Vec<u32> {
-    context_feature_indices(input.context, candidate.recorded(input.reading).1, bits)
+    context_feature_indices(input, candidate, bits)
         .into_iter()
         .map(|i| i as u32)
         .collect()
@@ -1319,7 +1319,7 @@ mod tests {
             candidates.iter().position(|c| c.surface == "漢").unwrap()
         );
         for (features, candidate) in examples.candidates(0).zip(&candidates) {
-            let expected: Vec<u32> = context_feature_indices("この", &candidate.surface, 22)
+            let expected: Vec<u32> = context_feature_indices(&input, candidate, 22)
                 .into_iter()
                 .map(|i| i as u32)
                 .collect();
@@ -1327,8 +1327,8 @@ mod tests {
         }
         let later = examples.candidates(1).next().unwrap();
         assert!(
-            later.contains(&(index_at("s6|の漢と手紙と\u{1f}缶", 22) as u32))
-                || later.contains(&(index_at("s6|の漢と手紙と\u{1f}漢", 22) as u32)),
+            later.contains(&(index_at("s6\u{1f}の漢と手紙と\u{1f}缶", 22) as u32))
+                || later.contains(&(index_at("s6\u{1f}の漢と手紙と\u{1f}漢", 22) as u32)),
             "the second 漢 is typed after the text before it"
         );
     }
@@ -1374,8 +1374,15 @@ mod tests {
         let context = ContextModel::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(context.is_for(&base));
-        let features = context_feature_indices("漢", "漢", 10).len();
-        assert_eq!(context.score("漢", "漢"), features as f32);
+        let engine = engine_of("かん\t漢\t\t10\n");
+        let input = RankingInput {
+            reading: "かん",
+            history: &[],
+            context: "漢",
+        };
+        let candidate = &engine.candidate_facts("かん", None)[0];
+        let features = context_feature_indices(&input, candidate, 10).len();
+        assert_eq!(context.score(&input, candidate), features as f32);
     }
 
     #[test]
