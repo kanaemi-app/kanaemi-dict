@@ -376,15 +376,51 @@ pub fn regression_tolerance(units: u64, first: u64) -> u64 {
 
 /// Kanaemi's context model file of the residual `weights`, `2^bits` of
 /// them, each times `strength`, paired with the `base` they were learned on
-/// top of.
+/// top of, which Kanaemi applies with the base's own-commit history features
+/// scaled by `history_scale` (0 to 1).
 pub fn context_model_file(
     base: &RankingModel,
     bits: u8,
     weights: &[f32],
     strength: f32,
+    history_scale: f32,
 ) -> Result<Vec<u8>, ModelError> {
     let weights = weights.iter().map(|w| w * strength).collect();
-    Ok(ContextModel::from_weights(base, bits, weights)?.to_bytes())
+    Ok(ContextModel::from_weights(base, bits, weights, history_scale)?.to_bytes())
+}
+
+/// The bits and the weights of a context model file Kanaemi reads (see
+/// [`context_model_file`]), to rescale a residual kept in a file without
+/// learning it again: the header holds the magic, the format version, the
+/// bits and, from version 3, the history scale, and the body `2^bits`
+/// little-endian weights.
+pub fn residual_weights(file: &[u8]) -> Result<(u8, Vec<f32>), ModelError> {
+    const MAGIC: &[u8; 8] = b"KANAEMIC";
+    if file.len() < 32 || &file[..8] != MAGIC {
+        return Err(ModelError::Magic);
+    }
+    let header = match u32::from_le_bytes(file[8..12].try_into().expect("four bytes")) {
+        2 => 32,
+        3 => 40,
+        version => return Err(ModelError::Version(version)),
+    };
+    let bits = file[12];
+    let body = file
+        .get(header..)
+        .ok_or(ModelError::Malformed("shorter than its header"))?;
+    if 4usize.checked_shl(u32::from(bits)) != Some(body.len()) {
+        return Err(ModelError::Malformed(
+            "the context weights are not 2^bits long",
+        ));
+    }
+    let weights = body
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect();
+    Ok((bits, weights))
 }
 
 /// The units of a document a typist types one by one: each word joined with
@@ -1428,12 +1464,13 @@ mod tests {
         std::fs::write(&path, small_model(&[("s\u{1f}漢", 1.0)])).unwrap();
         let base = RankingModel::open(&path).unwrap();
 
-        let bytes = context_model_file(&base, 10, &vec![0.5; 1 << 10], 2.0).unwrap();
+        let bytes = context_model_file(&base, 10, &vec![0.5; 1 << 10], 2.0, 0.5).unwrap();
 
         std::fs::write(&path, &bytes).unwrap();
         let context = ContextModel::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(context.is_for(&base));
+        assert_eq!(context.history_scale(), 0.5);
         let engine = engine_of("かん\t漢\t\t10\n");
         let input = RankingInput {
             reading: "かん",
@@ -1443,6 +1480,29 @@ mod tests {
         let candidate = &engine.candidate_facts("かん", None)[0];
         let features = context_feature_indices(&input, candidate, 10).len();
         assert_eq!(context.score(&input, candidate), features as f32);
+    }
+
+    #[test]
+    fn the_weights_of_a_context_model_file_are_read_back_as_written() {
+        let path = scratch_file("context-model-weights");
+        std::fs::write(&path, small_model(&[("s\u{1f}漢", 1.0)])).unwrap();
+        let base = RankingModel::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let weights: Vec<f32> = (0..1 << 10).map(|i| i as f32 * 0.25).collect();
+        let file = context_model_file(&base, 10, &weights, 2.0, 0.5).unwrap();
+
+        let (bits, read) = residual_weights(&file).unwrap();
+
+        assert_eq!(bits, 10);
+        assert_eq!(read, weights.iter().map(|w| w * 2.0).collect::<Vec<_>>());
+        assert!(matches!(
+            residual_weights(&file[..file.len() - 4]),
+            Err(ModelError::Malformed(_))
+        ));
+        assert!(matches!(
+            residual_weights(b"not a context model at all, by far"),
+            Err(ModelError::Magic)
+        ));
     }
 
     #[test]

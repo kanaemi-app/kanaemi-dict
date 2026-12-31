@@ -14,12 +14,12 @@ use kanaemi_dict::{
     BASE_LABEL, Base, BaseScores, ChainCounter, ChainWords, Class, Corrections, CorrectionsError,
     CutError, Dictionary, DistError, DocumentsError, Established, EvalDocument, EvalDocumentsError,
     Evaluation, ExampleFile, Examples, KanaReadingsError, KanjiError, Models, Readings,
-    ReadingsError, RejectedLines, Split, TitleReadings, TitlesError, UnidicError, UnidicReadings,
-    UnidicWord, Unit, UnitsError, WordCase, WordCasesError, WordResult, WordScore, WriteError,
-    agreement, as_counted, as_typed, check_words, choose_strength, clans, common_words,
-    compound_parts, conjugating_words, context_model_file, correction_uses, correction_uses_tsv,
-    counted_questions, counted_reading, counted_voicings, counted_words, counter_words,
-    cut_documents, dictionary_lines, document_ids, document_sources, document_texts,
+    ReadingsError, RejectedLines, Split, TitleReadings, TitlesError, Turns, UnidicError,
+    UnidicReadings, UnidicWord, Unit, UnitsError, WordCase, WordCasesError, WordResult, WordScore,
+    WriteError, agreement, as_counted, as_typed, check_words, choose_strength, clans, common_words,
+    compare_documents, compound_parts, conjugating_words, context_model_file, correction_uses,
+    correction_uses_tsv, counted_questions, counted_reading, counted_voicings, counted_words,
+    counter_words, cut_documents, dictionary_lines, document_ids, document_sources, document_texts,
     each_document_with_units, engine_with, evaluate_documents, examples_of_document,
     excluded_readings, field_dictionary, fragment_surfaces, gather, is_word,
     items_counting_small_numbers, kana_number_lines, kanji_entries, keys_diff_tsv,
@@ -29,12 +29,12 @@ use kanaemi_dict::{
     parse_corrections, parse_kana_readings, parse_other_readings, parse_word_cases, paths_of,
     person_dictionary, place_dictionary, place_names, plain_words, read_chain_words, read_names,
     read_title_entries, read_titles, read_titles_of, read_units, reading_form,
-    regression_tolerance, residual_examples_of_document, sample_tsv, shared_readings, sources_file,
-    split_documents, split_of, station_dictionary, take, text_units, title_entries, train, turn_of,
-    turned, typed_by_analyzer, typed_units, unihan_readings, unmet_checks_tsv, unnamed_entries,
-    unnamed_tsv, unnamed_words, wikidata_mismatches, wikidata_people, wikidata_readings,
-    wikidata_stations, with_people_read_by_leads, word_misses_tsv, word_scores_tsv,
-    write_atomically, write_kana_readings, year_dictionary,
+    regression_tolerance, residual_examples_of_document, residual_weights, sample_tsv,
+    shared_readings, sources_file, split_documents, split_of, station_dictionary, take, text_units,
+    title_entries, train, turn_of, turned, typed_by_analyzer, typed_units, unihan_readings,
+    unmet_checks_tsv, unnamed_entries, unnamed_tsv, unnamed_words, wikidata_mismatches,
+    wikidata_people, wikidata_readings, wikidata_stations, with_people_read_by_leads,
+    word_misses_tsv, word_scores_tsv, write_atomically, write_kana_readings, year_dictionary,
 };
 use kanaemi_engine::{ContextModel, Engine, RankingModel, TextDictionary};
 use rayon::prelude::*;
@@ -222,6 +222,10 @@ const RANKING_WITH_ADDITIONAL: EvaluationOutputs = EvaluationOutputs {
 };
 /// The context residual on top of the ranking model, paired with it.
 const CONTEXT_MODEL: &str = "build/dictionaries/base-context.model";
+/// The residual kept at [`CONTEXT_MODEL`] rewritten as `ranking
+/// --measure-only` measured it, with its history scale or its weights
+/// changed, for the homophone bench to measure with the same file.
+const SCALED_CONTEXT_MODEL: &str = "build/ranking-context-scaled.model";
 /// How the dev documents came out with the residual at each strength tried.
 const CONTEXT_STRENGTHS: &str = "build/ranking-context-strengths.tsv";
 /// [`RANKING_EVALUATION`] with the context residual on top of the model.
@@ -263,6 +267,9 @@ const RESIDUAL_BITS: u8 = 22;
 const RESIDUAL_RIDGE: f32 = 0.1;
 /// The strengths of the residual tried on the dev documents, in order.
 const STRENGTHS: [f32; 8] = [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
+/// What Kanaemi multiplies the base model's own-commit history features by
+/// while the residual is on, written into the residual's file.
+const HISTORY_SCALE: f32 = 1.0;
 /// Documents become examples a block at a time; a block closes once its units
 /// reach this many or its text [`BLOCK_BYTES`], and training holds one block
 /// at a time.
@@ -373,7 +380,7 @@ usage: kanaemi-dict units
          with --train-only, without what build/dictionaries/base-train.tsv
          gives and from base-train-seen-once.txt into
          build/dictionaries/train/, for evaluate --with
-       kanaemi-dict ranking [--context-only | --measure-only]
+       kanaemi-dict ranking [--context-only | --measure-only [--history-scale SCALE] [--residual-times TIMES]]
          train the ranking model on the candidates of
          build/dictionaries/base-train.tsv from the train documents of the
          base and of each field's additional dictionary, write it to
@@ -384,7 +391,13 @@ usage: kanaemi-dict units
          (build/ranking-context-strengths.tsv) and write it to
          build/dictionaries/base-context.model (or keep both models there
          and measure the dev documents with them again, with
-         --measure-only), and measure the eval
+         --measure-only, counting the units the residual turns first and
+         turns from first, and of each how many against the history of the
+         field's own commits; with --history-scale, the residual is measured
+         with that scale of the model's own-commit history features in place
+         of the one its file holds, with --residual-times, with its weights
+         multiplied by that, and either way written so to
+         build/ranking-context-scaled.model), and measure the eval
          documents without the model, with it and with the residual too,
          writing the tables of evaluate with the model as
          build/ranking-*.tsv and with the residual as
@@ -493,6 +506,8 @@ enum Error {
         path: PathBuf,
         source: kanaemi_engine::ModelError,
     },
+    #[error("{}: not a residual of {MODEL}; train the ranking again", path.display())]
+    ContextUnpaired { path: PathBuf },
     #[error("{}: {source}", path.display())]
     WordCases {
         path: PathBuf,
@@ -531,7 +546,11 @@ fn main() -> ExitCode {
         ["additional", ref names @ ..] => build_additional(names, false),
         ["ranking"] => train_ranking(Ranking::Train),
         ["ranking", "--context-only"] => train_ranking(Ranking::ContextOnly),
-        ["ranking", "--measure-only"] => train_ranking(Ranking::MeasureOnly),
+        ["ranking", "--measure-only", ref options @ ..] if Measure::parse(options).is_some() => {
+            train_ranking(Ranking::MeasureOnly(
+                Measure::parse(options).expect("checked by the guard"),
+            ))
+        }
         ["take"] => take_built(),
         ["dist"] => build_dist(),
         ["check-words"] => check_kept_words(&[]),
@@ -1200,15 +1219,46 @@ fn print_scores(label: &str, evaluation: &Evaluation) {
 }
 
 /// What `ranking` does before measuring the eval documents.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Ranking {
     /// Trains the ranking model, then the context residual on top of it.
     Train,
     /// Keeps the ranking model written before and trains the residual.
     ContextOnly,
     /// Keeps the model and the residual written before, measuring the dev
-    /// documents with them again.
-    MeasureOnly,
+    /// documents with them again, the residual rewritten as `Measure` says.
+    MeasureOnly(Measure),
+}
+
+/// How `ranking --measure-only` rewrites the kept residual before measuring
+/// with it; unchanged where nothing is given.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Measure {
+    /// The scale of the model's own-commit history features in place of
+    /// the one the residual's file holds.
+    history_scale: Option<f32>,
+    /// What the residual's weights are multiplied by.
+    residual_times: Option<f32>,
+}
+
+impl Measure {
+    /// The options after `--measure-only`, each a flag and its number, in
+    /// any order, each at most once.
+    fn parse(options: &[&str]) -> Option<Self> {
+        let mut measure = Self::default();
+        for pair in options.chunks(2) {
+            let slot = match pair {
+                [flag, _] if *flag == "--history-scale" => &mut measure.history_scale,
+                [flag, _] if *flag == "--residual-times" => &mut measure.residual_times,
+                _ => return None,
+            };
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(pair[1].parse().ok()?);
+        }
+        Some(measure)
+    }
 }
 
 /// Trains the models `mode` says to (see [`train_models`]) or measures the
@@ -1221,11 +1271,11 @@ fn train_ranking(mode: Ranking) -> Result<(), Error> {
     let listed = with_additional_in(TRAIN_ADDITIONAL, dictionary.clone(), &names)?;
     let established = train_established()?;
     let (model, context) = match mode {
-        Ranking::MeasureOnly => {
+        Ranking::MeasureOnly(measure) => {
             let model = Arc::new(open_model()?);
             let dev = typed_documents(Split::Dev, &established)?;
             println!("dev documents: {}", dev.len());
-            let context = measure_kept_context(&dev, &dictionary, &model)?;
+            let context = measure_kept_context(&dev, &dictionary, &model, measure)?;
             (model, context)
         }
         Ranking::Train | Ranking::ContextOnly => train_models(
@@ -1297,12 +1347,22 @@ fn open_model() -> Result<RankingModel, Error> {
 /// Measures the `dev` documents with `model` alone and with the context
 /// residual kept at [`CONTEXT_MODEL`] on top of it, when there is one,
 /// printing how many units come first with each, by the kind of document;
-/// gives the residual, to measure the eval documents with it.
+/// gives the residual, to measure the eval documents with it. Where
+/// `measure` says to, the residual is measured with its weights multiplied
+/// and with another history scale in place of what its file holds, and
+/// written so at [`SCALED_CONTEXT_MODEL`]. With the residual, the units
+/// that turn first and those that turn from first are counted too, and how
+/// many of each turned against what the field's own commits said.
 fn measure_kept_context(
     dev: &[EvalDocument],
     dictionary: &Arc<TextDictionary>,
     model: &Arc<RankingModel>,
+    measure: Measure,
 ) -> Result<Option<Arc<ContextModel>>, Error> {
+    let context_error = |source| Error::Model {
+        path: CONTEXT_MODEL.into(),
+        source,
+    };
     let dictionaries = std::slice::from_ref(dictionary);
     let nobody = |_: &Unit| false;
     let base = evaluate_documents(dev, dictionaries, Models::ranking(model), &nobody);
@@ -1315,30 +1375,77 @@ fn measure_kept_context(
         println!("no context residual at {CONTEXT_MODEL}");
         return Ok(None);
     }
-    let context = Arc::new(
-        ContextModel::open(CONTEXT_MODEL).map_err(|source| Error::Model {
+    let kept = ContextModel::open(CONTEXT_MODEL).map_err(context_error)?;
+    if !kept.is_for(model) {
+        return Err(Error::ContextUnpaired {
             path: CONTEXT_MODEL.into(),
-            source,
-        })?,
-    );
+        });
+    }
+    let context = if measure == Measure::default() {
+        kept
+    } else {
+        let history_scale = measure.history_scale.unwrap_or(kept.history_scale());
+        let context = match measure.residual_times {
+            Some(times) => {
+                let file = std::fs::read(CONTEXT_MODEL).map_err(|source| Error::Read {
+                    path: CONTEXT_MODEL.into(),
+                    source,
+                })?;
+                let (bits, weights) = residual_weights(&file).map_err(context_error)?;
+                let weights = weights.iter().map(|w| w * times).collect();
+                ContextModel::from_weights(model, bits, weights, history_scale)
+                    .map_err(context_error)?
+            }
+            None => kept
+                .with_history_scale(history_scale)
+                .map_err(context_error)?,
+        };
+        let bytes = context.to_bytes();
+        write_atomically(SCALED_CONTEXT_MODEL, |w| {
+            w.write_all(&bytes)
+                .map_err(write_error(SCALED_CONTEXT_MODEL))
+        })?;
+        context
+    };
+    let context = Arc::new(context);
     let with = evaluate_documents(
         dev,
         dictionaries,
         Models::with_context(model, &context),
         &nobody,
     );
+    let turns = compare_documents(
+        dev,
+        dictionaries,
+        Models::ranking(model),
+        Models::with_context(model, &context),
+    );
     let all = with.all().total();
+    let all_turns = turns.values().fold(Turns::default(), |mut all, turns| {
+        all.merge(*turns);
+        all
+    });
+    let turned = |turns: &Turns| {
+        format!(
+            "gained {} ({} over a wrong history), lost {} ({} against a right history)",
+            turns.gained, turns.gained_over_history, turns.lost, turns.lost_against_history
+        )
+    };
     println!(
-        "dev documents with the residual kept: first {} ({:+})",
+        "dev documents with the residual kept, weights times {}, at history scale {}: first {} ({:+}), {}",
+        measure.residual_times.unwrap_or(1.0),
+        context.history_scale(),
         all.first,
-        all.first as i64 - base_all.first as i64
+        all.first as i64 - base_all.first as i64,
+        turned(&all_turns),
     );
     for (kind, tallies) in &with.by_kind {
         let first = tallies.total().first;
         let before = base.by_kind.get(kind).map_or(0, |t| t.total().first);
         println!(
-            "  {kind}: first {first} ({:+})",
-            first as i64 - before as i64
+            "  {kind}: first {first} ({:+}), {}",
+            first as i64 - before as i64,
+            turned(turns.get(kind).unwrap_or(&Turns::default())),
         );
     }
     Ok(Some(context))
@@ -1537,7 +1644,8 @@ fn choose_context(
     for strength in STRENGTHS {
         let scaled = weights.iter().map(|w| w * strength).collect();
         let context = Arc::new(
-            ContextModel::from_weights(model, RESIDUAL_BITS, scaled).map_err(context_error)?,
+            ContextModel::from_weights(model, RESIDUAL_BITS, scaled, HISTORY_SCALE)
+                .map_err(context_error)?,
         );
         let evaluation = evaluate_documents(
             dev,
@@ -1574,8 +1682,8 @@ fn choose_context(
         );
         return Ok(None);
     };
-    let bytes =
-        context_model_file(model, RESIDUAL_BITS, weights, strength).map_err(context_error)?;
+    let bytes = context_model_file(model, RESIDUAL_BITS, weights, strength, HISTORY_SCALE)
+        .map_err(context_error)?;
     write_atomically(CONTEXT_MODEL, |w| {
         w.write_all(&bytes).map_err(write_error(CONTEXT_MODEL))
     })?;

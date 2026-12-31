@@ -456,7 +456,7 @@ mod tests {
         let path = dir.join("model");
         std::fs::write(&path, &base_model).unwrap();
         let parsed = RankingModel::open(&path).unwrap();
-        let context = kanaemi_engine::ContextModel::from_weights(&parsed, 10, vec![0.5; 1024])
+        let context = kanaemi_engine::ContextModel::from_weights(&parsed, 10, vec![0.5; 1024], 1.0)
             .unwrap()
             .to_bytes();
         let kept = kept(
