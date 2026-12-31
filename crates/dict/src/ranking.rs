@@ -286,7 +286,7 @@ pub fn residual_examples_of_document(
 /// Where the residual's weights of `candidate` are, among `2^bits`: what
 /// Kanaemi scores it by and training learns.
 pub fn residual_indices(input: &RankingInput, candidate: &CandidateFacts, bits: u8) -> Vec<u32> {
-    context_feature_indices(input.context, candidate.recorded(input.reading).1, bits)
+    context_feature_indices(input, candidate, bits)
         .into_iter()
         .map(|i| i as u32)
         .collect()
@@ -338,23 +338,40 @@ impl BaseScores {
 /// The strength of the residual chosen by the dev documents: of the
 /// strengths tried, each with the units each kind of source gets first, the
 /// one that gets the most units first in all while no kind gets fewer than
-/// with the `base` alone; none, when every strength loses some kind or gains
-/// nothing. A residual that helps one kind of text at the cost of another is
-/// not shipped.
+/// with the `base` alone by more than its `tolerance` (see
+/// [`regression_tolerance`]); none, when every strength loses some kind or
+/// gains nothing. A residual that helps one kind of text at the cost of
+/// another is not shipped.
 pub fn choose_strength(
     base: &BTreeMap<String, u64>,
+    tolerance: &BTreeMap<String, u64>,
     tried: &[(f32, BTreeMap<String, u64>)],
 ) -> Option<f32> {
     let total = |firsts: &BTreeMap<String, u64>| firsts.values().sum::<u64>();
     tried
         .iter()
         .filter(|(_, firsts)| {
-            base.iter()
-                .all(|(kind, &first)| firsts.get(kind).copied().unwrap_or(0) >= first)
+            base.iter().all(|(kind, &first)| {
+                let allowed = tolerance.get(kind).copied().unwrap_or(0);
+                firsts.get(kind).copied().unwrap_or(0) + allowed >= first
+            })
         })
         .filter(|(_, firsts)| total(firsts) > total(base))
         .max_by(|a, b| total(&a.1).cmp(&total(&b.1)))
         .map(|(strength, _)| *strength)
+}
+
+/// How far the units a kind of source gets `first` of its `units` may fall
+/// before it counts as a regression rather than noise: one standard
+/// deviation of the binomial count, `ceil(sqrt(n · p · (1 − p)))` with
+/// `p = first / units`, so a small kind is not lost by one unit's swing and
+/// no kind drops out of the rule.
+pub fn regression_tolerance(units: u64, first: u64) -> u64 {
+    if units == 0 {
+        return 0;
+    }
+    let p = first as f64 / units as f64;
+    (units as f64 * p * (1.0 - p)).sqrt().ceil() as u64
 }
 
 /// Kanaemi's context model file of the residual `weights`, `2^bits` of
@@ -1319,7 +1336,7 @@ mod tests {
             candidates.iter().position(|c| c.surface == "漢").unwrap()
         );
         for (features, candidate) in examples.candidates(0).zip(&candidates) {
-            let expected: Vec<u32> = context_feature_indices("この", &candidate.surface, 22)
+            let expected: Vec<u32> = context_feature_indices(&input, candidate, 22)
                 .into_iter()
                 .map(|i| i as u32)
                 .collect();
@@ -1327,8 +1344,8 @@ mod tests {
         }
         let later = examples.candidates(1).next().unwrap();
         assert!(
-            later.contains(&(index_at("s6|の漢と手紙と\u{1f}缶", 22) as u32))
-                || later.contains(&(index_at("s6|の漢と手紙と\u{1f}漢", 22) as u32)),
+            later.contains(&(index_at("s6\u{1f}の漢と手紙と\u{1f}缶", 22) as u32))
+                || later.contains(&(index_at("s6\u{1f}の漢と手紙と\u{1f}漢", 22) as u32)),
             "the second 漢 is typed after the text before it"
         );
     }
@@ -1342,24 +1359,67 @@ mod tests {
             ])
         };
         let base = kinds(100, 200);
+        let exact = kinds(0, 0);
 
         let tried = [
             (0.5, kinds(101, 205)),
             (1.0, kinds(99, 215)),
             (2.0, kinds(100, 207)),
         ];
-        assert_eq!(choose_strength(&base, &tried), Some(2.0));
+        assert_eq!(choose_strength(&base, &exact, &tried), Some(2.0));
 
         assert_eq!(
-            choose_strength(&base, &[(0.5, kinds(99, 250))]),
+            choose_strength(&base, &exact, &[(0.5, kinds(99, 250))]),
             None,
             "aozora loses"
         );
         assert_eq!(
-            choose_strength(&base, &[(0.5, kinds(100, 200))]),
+            choose_strength(&base, &exact, &[(0.5, kinds(100, 200))]),
             None,
             "nothing is gained"
         );
+    }
+
+    #[test]
+    fn a_kind_may_fall_within_the_noise_of_its_count() {
+        let kinds = |aozora: u64, wikipedia: u64| {
+            std::collections::BTreeMap::from([
+                ("aozora".to_owned(), aozora),
+                ("wikipedia".to_owned(), wikipedia),
+            ])
+        };
+        let base = kinds(100, 200);
+        let tolerance = kinds(2, 0);
+
+        assert_eq!(
+            choose_strength(&base, &tolerance, &[(1.0, kinds(98, 215))]),
+            Some(1.0),
+            "aozora falls by its tolerance"
+        );
+        assert_eq!(
+            choose_strength(&base, &tolerance, &[(1.0, kinds(97, 215))]),
+            None,
+            "aozora falls beyond its tolerance"
+        );
+        assert_eq!(
+            choose_strength(&base, &tolerance, &[(1.0, kinds(105, 199))]),
+            None,
+            "wikipedia has no tolerance"
+        );
+    }
+
+    #[test]
+    fn the_tolerance_is_one_standard_deviation_of_the_binomial_count() {
+        // sqrt(1314 · (1220/1314) · (94/1314)) = 9.34, rounded up.
+        assert_eq!(regression_tolerance(1314, 1220), 10);
+        // sqrt(100000 · 0.93 · 0.07) = 80.68, rounded up.
+        assert_eq!(regression_tolerance(100_000, 93_000), 81);
+        assert_eq!(
+            regression_tolerance(10, 10),
+            0,
+            "every unit first: no noise"
+        );
+        assert_eq!(regression_tolerance(0, 0), 0, "no units");
     }
 
     #[test]
@@ -1374,8 +1434,15 @@ mod tests {
         let context = ContextModel::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(context.is_for(&base));
-        let features = context_feature_indices("漢", "漢", 10).len();
-        assert_eq!(context.score("漢", "漢"), features as f32);
+        let engine = engine_of("かん\t漢\t\t10\n");
+        let input = RankingInput {
+            reading: "かん",
+            history: &[],
+            context: "漢",
+        };
+        let candidate = &engine.candidate_facts("かん", None)[0];
+        let features = context_feature_indices(&input, candidate, 10).len();
+        assert_eq!(context.score(&input, candidate), features as f32);
     }
 
     #[test]

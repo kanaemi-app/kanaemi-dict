@@ -29,9 +29,9 @@ use kanaemi_dict::{
     parse_corrections, parse_kana_readings, parse_other_readings, parse_word_cases, paths_of,
     person_dictionary, place_dictionary, place_names, plain_words, read_chain_words, read_names,
     read_title_entries, read_titles, read_titles_of, read_units, reading_form,
-    residual_examples_of_document, sample_tsv, shared_readings, sources_file, split_documents,
-    split_of, station_dictionary, take, text_units, title_entries, train, turn_of, turned,
-    typed_by_analyzer, typed_units, unihan_readings, unmet_checks_tsv, unnamed_entries,
+    regression_tolerance, residual_examples_of_document, sample_tsv, shared_readings, sources_file,
+    split_documents, split_of, station_dictionary, take, text_units, title_entries, train, turn_of,
+    turned, typed_by_analyzer, typed_units, unihan_readings, unmet_checks_tsv, unnamed_entries,
     unnamed_tsv, unnamed_words, wikidata_mismatches, wikidata_people, wikidata_readings,
     wikidata_stations, with_people_read_by_leads, word_misses_tsv, word_scores_tsv,
     write_atomically, write_kana_readings, year_dictionary,
@@ -1403,7 +1403,18 @@ fn choose_context(
     };
     let dictionaries = std::slice::from_ref(dictionary);
     let nobody = |_: &Unit| false;
-    let mut tsv = String::from("strength\tkind\tunits\tfirst\tbest_first\tloss\n");
+    let base = evaluate_documents(dev, dictionaries, Models::ranking(model), &nobody);
+    let tolerance: BTreeMap<String, u64> = base
+        .by_kind
+        .iter()
+        .map(|(kind, tallies)| (kind.as_str(), tallies))
+        .chain([("all", &base.all())])
+        .map(|(kind, tallies)| {
+            let s = tallies.total();
+            (kind.to_owned(), regression_tolerance(s.units, s.first))
+        })
+        .collect();
+    let mut tsv = String::from("strength\tkind\tunits\tfirst\tbest_first\tloss\ttolerance\n");
     let mut record = |strength: f32, evaluation: &Evaluation| {
         let all = evaluation.all();
         for (kind, tallies) in evaluation
@@ -1414,16 +1425,16 @@ fn choose_context(
         {
             let s = tallies.total();
             tsv.push_str(&format!(
-                "{strength}\t{kind}\t{}\t{}\t{}\t{}\n",
+                "{strength}\t{kind}\t{}\t{}\t{}\t{}\t{}\n",
                 s.units,
                 s.first,
                 s.best_first,
-                s.loss()
+                s.loss(),
+                tolerance.get(kind).copied().unwrap_or(0)
             ));
         }
         all.total()
     };
-    let base = evaluate_documents(dev, dictionaries, Models::ranking(model), &nobody);
     let base_all = record(0.0, &base);
     println!(
         "dev documents with the model: first {} of {} units",
@@ -1453,7 +1464,7 @@ fn choose_context(
         w.write_all(tsv.as_bytes())
             .map_err(write_error(CONTEXT_STRENGTHS))
     })?;
-    let Some(strength) = choose_strength(&firsts(&base), &tried) else {
+    let Some(strength) = choose_strength(&firsts(&base), &tolerance, &tried) else {
         for path in [CONTEXT_MODEL, &format!("{CONTEXT_MODEL}.sources.txt")] {
             match std::fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -1466,7 +1477,7 @@ fn choose_context(
             }
         }
         println!(
-            "no strength of the residual gets more dev units first without a kind losing: no context model, strengths: {CONTEXT_STRENGTHS}"
+            "no strength of the residual gets more dev units first without a kind losing beyond its noise: no context model, strengths: {CONTEXT_STRENGTHS}"
         );
         return Ok(None);
     };
