@@ -287,7 +287,7 @@ dependencies = [
 [[package]]
 name = "kanaemi-core"
 version = "0.0.0"
-source = "git+https://github.com/kanaemi-app/kanaemi?rev=122011937731804b7d1788aeee4a866827812690#122011937731804b7d1788aeee4a866827812690"
+source = "git+https://github.com/kanaemi-app/kanaemi?rev=cf7026a60a19e87a7bc87eceef31837659be07bb#cf7026a60a19e87a7bc87eceef31837659be07bb"
 
 [[package]]
 name = "kanaemi-dict"
@@ -310,7 +310,7 @@ dependencies = [
 [[package]]
 name = "kanaemi-engine"
 version = "0.0.0"
-source = "git+https://github.com/kanaemi-app/kanaemi?rev=122011937731804b7d1788aeee4a866827812690#122011937731804b7d1788aeee4a866827812690"
+source = "git+https://github.com/kanaemi-app/kanaemi?rev=cf7026a60a19e87a7bc87eceef31837659be07bb#cf7026a60a19e87a7bc87eceef31837659be07bb"
 dependencies = [
  "encoding_rs",
  "fst",
@@ -327,7 +327,7 @@ dependencies = [
 [[package]]
 name = "kanaemi-functions"
 version = "0.0.0"
-source = "git+https://github.com/kanaemi-app/kanaemi?rev=122011937731804b7d1788aeee4a866827812690#122011937731804b7d1788aeee4a866827812690"
+source = "git+https://github.com/kanaemi-app/kanaemi?rev=cf7026a60a19e87a7bc87eceef31837659be07bb#cf7026a60a19e87a7bc87eceef31837659be07bb"
 dependencies = [
  "getrandom",
  "kanaemi-engine",

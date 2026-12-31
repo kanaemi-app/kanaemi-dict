@@ -496,6 +496,9 @@ pub trait Field: Converter {
     /// has never committed.
     fn start_over(&mut self);
     fn type_text(&mut self, text: &str);
+    /// Commits `surface` for `reading` converted with `okurigana`, as the
+    /// typist picks it: what the field remembers of its commits.
+    fn commit(&mut self, reading: &str, okurigana: Option<&str>, surface: &str);
 }
 
 impl Field for Engine {
@@ -510,14 +513,26 @@ impl Field for Engine {
     fn type_text(&mut self, text: &str) {
         self.learn(&Effect::Typed(text.to_owned()));
     }
+
+    fn commit(&mut self, reading: &str, okurigana: Option<&str>, surface: &str) {
+        self.learn(&Effect::Committed {
+            reading: reading.to_owned(),
+            okurigana: okurigana.map(str::to_owned),
+            surface: surface.to_owned(),
+        });
+        // A commit also records the pick, which Kanaemi keeps across fields
+        // to favor a pair picked again and again; the evaluation measures
+        // the dictionary and the models, not the picks.
+        self.replace_selections(Selections::default());
+    }
 }
 
 /// Converts a document's units in order, handing `record` each unit with
 /// the surfaces offered and its surface's rank, in one input field that
-/// starts the document over and takes the document's `text` before each
-/// unit as the text typed so far. Nothing is committed: a commit moves what
-/// was picked up the next time, which is Kanaemi learning the typist, not
-/// the dictionary. A model reads the text before the unit.
+/// starts the document over, takes the document's `text` before each unit
+/// as the text typed so far, and commits each unit's surface once it is
+/// converted, as a typist does: the field's commits and the text before the
+/// unit are what a model and Kanaemi's own rules read.
 pub fn evaluate_document(
     field: &mut impl Field,
     units: &[Unit],
@@ -529,8 +544,9 @@ pub fn evaluate_document(
 
 /// [`evaluate_document`], typing a compound not offered as its `parts`, by
 /// where it starts, as a typist does with a compound no dictionary has
-/// (長崎短期大学 as 長崎 and 短期大学): its parts are recorded in its place,
-/// and the compound is not. Gives how many compounds were typed so.
+/// (長崎短期大学 as 長崎 and 短期大学): its parts are recorded and committed
+/// in its place, and the compound is not. Gives how many compounds were
+/// typed so.
 pub fn evaluate_document_with_parts(
     field: &mut impl Field,
     units: &[Unit],
@@ -552,10 +568,14 @@ pub fn evaluate_document_with_parts(
                 split += 1;
                 for part in parts {
                     let (offered, rank) = convert_in(field, &chars, &mut typed, part);
+                    commit(field, part);
                     record(part, &offered, rank);
                 }
             }
-            None => record(unit, &offered, rank),
+            None => {
+                commit(field, unit);
+                record(unit, &offered, rank);
+            }
         }
     }
     split
@@ -579,6 +599,14 @@ fn convert_in(
     let offered = offered(field, &query.reading, query.okurigana.as_deref());
     let rank = rank_in(&offered, &query.expected);
     (offered, rank)
+}
+
+/// Commits `unit`'s surface as it was typed, offered or not: a typist who
+/// gets the surface into the field some other way has committed it all the
+/// same, and the model was trained with every unit in the history.
+fn commit(field: &mut impl Field, unit: &Unit) {
+    let query = query_of(unit);
+    field.commit(&query.reading, query.okurigana.as_deref(), &query.expected);
 }
 
 /// The 1-based rank of the expected candidate, if it is offered at all. As
@@ -971,11 +999,14 @@ mod tests {
         assert!(lines[1..].iter().all(|l| l.ends_with("\t1\t")));
     }
 
-    /// Offers `candidates` for every reading, and records the text typed.
+    /// Offers `candidates` for every reading, and records the text typed
+    /// and the commits, in the order they came.
     #[derive(Default)]
     struct Fake {
         candidates: Vec<&'static str>,
         texts: Vec<String>,
+        commits: Vec<(String, Option<String>, String)>,
+        events: Vec<String>,
     }
 
     impl Converter for Fake {
@@ -994,11 +1025,84 @@ mod tests {
     impl Field for Fake {
         fn start_over(&mut self) {
             self.texts.clear();
+            self.commits.clear();
+            self.events.clear();
         }
 
         fn type_text(&mut self, text: &str) {
             self.texts.push(text.into());
+            self.events.push(format!("typed {text}"));
         }
+
+        fn commit(&mut self, reading: &str, okurigana: Option<&str>, surface: &str) {
+            self.commits
+                .push((reading.into(), okurigana.map(str::to_owned), surface.into()));
+            self.events.push(format!("committed {surface}"));
+        }
+    }
+
+    #[test]
+    fn each_unit_is_committed_once_converted_before_the_next_text_is_typed() {
+        let mut field = Fake {
+            candidates: vec!["漢"],
+            ..Fake::default()
+        };
+        let mut units = [
+            unit("かん", "漢", None),
+            unit("かいた", "書いた", Some(("か", "書"))),
+        ];
+        units[0].position = 1;
+        units[1].position = 3;
+
+        evaluate_document(&mut field, &units, "あ漢い書いた", |_, _, _| {});
+
+        assert_eq!(
+            field.commits,
+            [
+                ("かん".into(), None, "漢".into()),
+                ("かい".into(), Some("い".into()), "書い".into()),
+            ],
+            "the surface not offered is committed too, as the typist got it in"
+        );
+        assert_eq!(
+            field.events,
+            ["typed あ", "committed 漢", "typed 漢い", "committed 書い"]
+        );
+    }
+
+    #[test]
+    fn a_compound_typed_as_its_parts_commits_the_parts_and_not_the_compound() {
+        let mut field = Fake::default();
+        let compound = Unit {
+            compound: true,
+            ..unit("ながさきたんきだいがく", "長崎短期大学", None)
+        };
+        let parts = HashMap::from([(
+            0,
+            vec![
+                Unit {
+                    position: 0,
+                    ..unit("ながさき", "長崎", None)
+                },
+                Unit {
+                    position: 2,
+                    ..unit("たんきだいがく", "短期大学", None)
+                },
+            ],
+        )]);
+
+        evaluate_document_with_parts(
+            &mut field,
+            &[compound],
+            &parts,
+            "長崎短期大学",
+            |_, _, _| {},
+        );
+
+        assert_eq!(
+            field.events,
+            ["committed 長崎", "typed 長崎", "committed 短期大学"]
+        );
     }
 
     #[test]
@@ -1079,16 +1183,25 @@ mod tests {
     }
 
     #[test]
-    fn a_surface_typed_before_in_the_document_does_not_move_up() {
+    fn a_surface_committed_before_in_the_document_moves_up_as_in_kanaemi() {
         let dictionary = dictionary("てがみ\t手紙\t\t100\nてがみ\t手神\t\t200\n");
         let units = [unit("てがみ", "手神", None), unit("てがみ", "手神", None)];
-        let mut tallies = Tallies::default();
+        let mut ranks = Vec::new();
 
-        evaluate_document(&mut engine(dictionary), &units, "", |u, o, r| {
-            tallies.add(u, o, r)
-        });
+        evaluate_document(&mut engine(dictionary), &units, "", |_, _, r| ranks.push(r));
 
-        assert_eq!(tallies.score(Class::Word).first, 0);
+        assert_eq!(ranks, [Some(2), Some(1)]);
+    }
+
+    #[test]
+    fn the_commits_of_a_document_leave_no_picks_to_keep() {
+        let dictionary = dictionary("てがみ\t手紙\t\t100\nてがみ\t手神\t\t200\n");
+        let units: Vec<Unit> = (0..3).map(|_| unit("てがみ", "手神", None)).collect();
+        let mut engine = engine(dictionary);
+
+        evaluate_document(&mut engine, &units, "", |_, _, _| {});
+
+        assert!(engine.take_selections().is_none());
     }
 
     #[test]

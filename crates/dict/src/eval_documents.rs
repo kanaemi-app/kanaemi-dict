@@ -7,13 +7,16 @@ use std::fmt::Write as _;
 use std::io::BufRead;
 use std::sync::Arc;
 
-use kanaemi_engine::{ContextModel, RankingModel, TextDictionary};
+use kanaemi_engine::{
+    CandidateFacts, ContextModel, Engine, HISTORY_LEN, RankingModel, TextDictionary,
+};
 use rayon::prelude::*;
 
 use crate::documents::each_document;
 use crate::{
     ChainSpan, Class, DocumentsError, Established, Score, Split, Tallies, Unit, UnitsError,
-    as_typed, engine_with, evaluate_document, evaluate_document_with_parts, read_units, split_of,
+    as_typed, engine_with, evaluate_document, evaluate_document_with_parts, query_of, read_units,
+    split_of,
 };
 
 /// A document of the eval split with its units in position order.
@@ -496,6 +499,159 @@ pub fn evaluate_documents(
     evaluation
 }
 
+/// What the field's own commits in the document said of a unit as it was
+/// converted: nothing, since nothing had been committed for its reading, or
+/// the surface committed last for it, the unit's own or another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum History {
+    None,
+    Right,
+    Wrong,
+}
+
+/// What the field's own commits say of `unit`, offered `candidates`: how
+/// `commits` holds the field's commits of readings and surfaces as the engine
+/// keeps them, oldest first and at most [`HISTORY_LEN`], after which `unit`'s
+/// own commit is recorded there.
+pub fn history_of(
+    commits: &mut Vec<(String, String)>,
+    unit: &Unit,
+    candidates: &[CandidateFacts],
+) -> History {
+    let query = query_of(unit);
+    // Kanaemi records a commit, and looks a candidate's history up, by the
+    // candidate's own pair: a numeric candidate by its numeric item.
+    let (reading, surface) = match candidates.iter().find(|c| c.surface == query.expected) {
+        Some(candidate) => {
+            let (reading, surface) = candidate.recorded(&query.reading);
+            (reading.to_owned(), surface.to_owned())
+        }
+        None => (query.reading, query.expected),
+    };
+    let history = match commits.iter().rev().find(|(r, _)| *r == reading) {
+        None => History::None,
+        Some((_, s)) if *s == surface => History::Right,
+        Some(_) => History::Wrong,
+    };
+    commits.push((reading, surface));
+    if commits.len() > HISTORY_LEN {
+        commits.remove(0);
+    }
+    history
+}
+
+/// The units that come first under one ranking and not under another, and
+/// how many of them turned against the field's own commits: the typist sees
+/// these two as what a ranking on top of the history wins and costs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Turns {
+    /// Not first before, first after.
+    pub gained: u64,
+    /// Of `gained`, the units whose reading had last been committed as
+    /// another surface: the history was wrong and the ranking after put the
+    /// unit first anyway.
+    pub gained_over_history: u64,
+    /// First before, not after.
+    pub lost: u64,
+    /// Of `lost`, the units whose reading had last been committed as their
+    /// own surface: the history was right and the ranking after overrode
+    /// it.
+    pub lost_against_history: u64,
+}
+
+impl Turns {
+    pub fn merge(&mut self, other: Turns) {
+        self.gained += other.gained;
+        self.gained_over_history += other.gained_over_history;
+        self.lost += other.lost;
+        self.lost_against_history += other.lost_against_history;
+    }
+}
+
+/// How the same units, in the same order, turned between the pass `before`
+/// and the pass `after`, each giving per unit what the history said and
+/// whether it came first.
+pub fn turns_between(before: &[(History, bool)], after: &[(History, bool)]) -> Turns {
+    assert_eq!(
+        before.len(),
+        after.len(),
+        "the passes convert the same units"
+    );
+    let mut turns = Turns::default();
+    for (&(history, first_before), &(_, first_after)) in before.iter().zip(after) {
+        match (first_before, first_after) {
+            (false, true) => {
+                turns.gained += 1;
+                turns.gained_over_history += u64::from(history == History::Wrong);
+            }
+            (true, false) => {
+                turns.lost += 1;
+                turns.lost_against_history += u64::from(history == History::Right);
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+/// Converts every document's units as [`evaluate_documents`] does, once
+/// ranking with `before` and once with `after`, and counts per kind of
+/// source the units of the classes [`Tallies::total`] counts that come
+/// first under one and not the other (see [`Turns`]).
+pub fn compare_documents(
+    docs: &[EvalDocument],
+    dictionaries: &[Arc<TextDictionary>],
+    before: Models,
+    after: Models,
+) -> BTreeMap<String, Turns> {
+    let outcomes = |field: &mut Engine, doc: &EvalDocument, models: Models| {
+        field.set_model(models.ranking.cloned());
+        field.set_context_model(models.context.cloned());
+        let mut converted = Vec::with_capacity(doc.units.len());
+        evaluate_document_with_parts(field, &doc.units, &doc.parts, &doc.text, |unit, _, rank| {
+            converted.push((unit.clone(), rank == Some(1)));
+        });
+        // The engine's commits are mirrored after the pass, which holds the
+        // engine: how it recorded each unit depends on the candidates it
+        // offered for the unit's reading, which do not depend on the pass.
+        let mut commits = Vec::new();
+        let mut outcomes = Vec::with_capacity(converted.len());
+        for (unit, first) in converted {
+            let query = query_of(&unit);
+            let candidates = field.candidate_facts(&query.reading, query.okurigana.as_deref());
+            let history = history_of(&mut commits, &unit, &candidates);
+            if Class::of(&unit).in_total() {
+                outcomes.push((history, first));
+            }
+        }
+        outcomes
+    };
+    let chunk = docs.len().div_ceil(rayon::current_num_threads() * 4).max(1);
+    let parts: Vec<BTreeMap<String, Turns>> = docs
+        .par_chunks(chunk)
+        .map(|chunk| {
+            let mut field = engine_with(dictionaries);
+            let mut part: BTreeMap<String, Turns> = BTreeMap::new();
+            for doc in chunk {
+                let kind = doc.doc_id.split(':').next().unwrap_or_default();
+                let turns = turns_between(
+                    &outcomes(&mut field, doc, before),
+                    &outcomes(&mut field, doc, after),
+                );
+                part.entry(kind.to_owned()).or_default().merge(turns);
+            }
+            part
+        })
+        .collect();
+    let mut turns: BTreeMap<String, Turns> = BTreeMap::new();
+    for part in parts {
+        for (kind, part) in part {
+            turns.entry(kind).or_default().merge(part);
+        }
+    }
+    turns
+}
+
 /// One key's line of [`Tallies::keys_tsv`].
 struct KeyLine {
     units: u64,
@@ -577,7 +733,7 @@ mod tests {
 
     // Splits computed apart from this code: aozora:000001 is train,
     // aozora:000013 dev, and aozora:000004 and aozora:000015 eval.
-    fn unit(doc_id: &str, position: usize, reading: &str, surface: &str) -> Unit {
+    pub(super) fn unit(doc_id: &str, position: usize, reading: &str, surface: &str) -> Unit {
         Unit {
             particle: None,
             suru: None,
@@ -1290,8 +1446,9 @@ mod tests {
 mod model_tests {
     use kanaemi_engine::RankingModel;
 
+    use super::tests::unit;
     use super::*;
-    use crate::model_file;
+    use crate::{Numeric, engine, model_file};
 
     #[test]
     fn with_a_model_the_candidates_go_by_its_scores() {
@@ -1350,5 +1507,169 @@ mod model_tests {
 
         assert_eq!(without.all().total().first, 0);
         assert_eq!(with.all().total().first, 1);
+    }
+
+    #[test]
+    fn the_history_of_a_unit_is_what_was_committed_last_for_its_reading() {
+        let mut commits = Vec::new();
+
+        let first = history_of(&mut commits, &unit("aozora:1", 0, "きしゃ", "記者"), &[]);
+        let same = history_of(&mut commits, &unit("aozora:1", 3, "きしゃ", "記者"), &[]);
+        let other = history_of(&mut commits, &unit("aozora:1", 6, "きしゃ", "汽車"), &[]);
+        let again = history_of(&mut commits, &unit("aozora:1", 9, "きしゃ", "汽車"), &[]);
+        let unrelated = history_of(&mut commits, &unit("aozora:1", 12, "ほん", "本"), &[]);
+
+        assert_eq!(
+            [first, same, other, again, unrelated],
+            [
+                History::None,
+                History::Right,
+                History::Wrong,
+                History::Right,
+                History::None
+            ]
+        );
+    }
+
+    #[test]
+    fn a_commit_is_forgotten_once_as_many_others_as_the_engine_keeps_follow() {
+        let mut commits = Vec::new();
+        let others = |commits: &mut Vec<(String, String)>, n: usize| {
+            for i in 0..n {
+                history_of(commits, &unit("aozora:1", 3 * i, "ほん", "本"), &[]);
+            }
+        };
+
+        history_of(&mut commits, &unit("aozora:1", 0, "きしゃ", "記者"), &[]);
+        others(&mut commits, HISTORY_LEN - 1);
+        let within = history_of(&mut commits, &unit("aozora:1", 0, "きしゃ", "記者"), &[]);
+        others(&mut commits, HISTORY_LEN);
+        let beyond = history_of(&mut commits, &unit("aozora:1", 0, "きしゃ", "記者"), &[]);
+
+        assert_eq!([within, beyond], [History::Right, History::None]);
+    }
+
+    #[test]
+    fn a_numeric_unit_shares_its_history_with_other_numbers_as_the_engine_records_it() {
+        let (dictionary, invalid) = TextDictionary::parse("{}ほん\t{}本\t\t5\n{}ほん\t{}品\t\t9\n");
+        assert!(invalid.is_empty(), "{invalid:?}");
+        let engine = engine(Arc::new(dictionary));
+        let numeric = |position, reading: &str, surface: &str, value: &str| Unit {
+            numeric: Some(Numeric {
+                reading: "{}ほん".into(),
+                surface: "{}本".into(),
+                value: value.into(),
+                kana: String::new(),
+            }),
+            ..unit("aozora:1", position, reading, surface)
+        };
+        let mut commits = Vec::new();
+
+        let three = history_of(
+            &mut commits,
+            &numeric(0, "3ほん", "3本", "3"),
+            &engine.candidate_facts("3ほん", None),
+        );
+        let four = history_of(
+            &mut commits,
+            &numeric(3, "4ほん", "4本", "4"),
+            &engine.candidate_facts("4ほん", None),
+        );
+        let other = history_of(
+            &mut commits,
+            &numeric(6, "5ほん", "5品", "5"),
+            &engine.candidate_facts("5ほん", None),
+        );
+
+        assert_eq!(
+            [three, four, other],
+            [History::None, History::Right, History::Wrong],
+            "the engine records 3本 as 本's numeric item, which 4ほん looks up"
+        );
+    }
+
+    #[test]
+    fn turns_count_the_units_that_change_rank_and_those_turned_against_the_history() {
+        let before = [
+            (History::Wrong, false),
+            (History::None, false),
+            (History::Right, true),
+            (History::Wrong, true),
+            (History::Right, true),
+            (History::None, false),
+        ];
+        let after = [
+            (History::Wrong, true),
+            (History::None, true),
+            (History::Right, false),
+            (History::Wrong, false),
+            (History::Right, true),
+            (History::None, false),
+        ];
+
+        let turns = turns_between(&before, &after);
+
+        assert_eq!(
+            turns,
+            Turns {
+                gained: 2,
+                gained_over_history: 1,
+                lost: 2,
+                lost_against_history: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn documents_are_compared_between_two_rankings_by_kind() {
+        let dictionary = {
+            let (dictionary, invalid) =
+                TextDictionary::parse("てがみ\t手紙\t\t100\nてがみ\t手神\t\t200\n");
+            assert_eq!(invalid, []);
+            Arc::new(dictionary)
+        };
+        let doc = EvalDocument {
+            doc_id: "aozora:1".into(),
+            source_id: "aozora-text".into(),
+            units: vec![
+                unit("aozora:1", 0, "てがみ", "手神"),
+                unit("aozora:1", 2, "てがみ", "手神"),
+            ],
+            text: "手神手神".into(),
+            compounds: Vec::new(),
+            parts: HashMap::new(),
+            chains: Vec::new(),
+        };
+        let model = {
+            let bits = 10;
+            let mut weights = vec![0.0f32; 1 << bits];
+            let at = xxhash_rust::xxh3::xxh3_64("s\u{1f}手神".as_bytes()) & ((1 << bits) - 1);
+            weights[at as usize] = 10.0;
+            let path = std::env::temp_dir()
+                .join(format!("kanaemi-dict-compare-model-{}", std::process::id()));
+            std::fs::write(&path, model_file(bits, &weights)).unwrap();
+            let model = RankingModel::open(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            Arc::new(model)
+        };
+
+        let turns = compare_documents(
+            std::slice::from_ref(&doc),
+            std::slice::from_ref(&dictionary),
+            Models::default(),
+            Models::ranking(&model),
+        );
+        let back = compare_documents(
+            std::slice::from_ref(&doc),
+            std::slice::from_ref(&dictionary),
+            Models::ranking(&model),
+            Models::default(),
+        );
+
+        assert_eq!(turns.keys().collect::<Vec<_>>(), ["aozora"]);
+        assert_eq!(turns["aozora"].gained, back["aozora"].lost);
+        assert!(turns["aozora"].gained >= 1);
+        assert_eq!(turns["aozora"].lost, 0);
+        assert_eq!(turns["aozora"].gained_over_history, 0);
     }
 }
