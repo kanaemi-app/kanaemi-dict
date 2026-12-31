@@ -594,6 +594,10 @@ mod tests {
         fn type_text(&mut self, text: &str) {
             self.typed.push_str(text);
         }
+
+        fn commit(&mut self, _reading: &str, _okurigana: Option<&str>, _surface: &str) {
+            unreachable!("a check case commits nothing");
+        }
     }
 
     #[test]

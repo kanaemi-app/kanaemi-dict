@@ -74,6 +74,7 @@ just additional                # 追加辞書を作る
 # 並べ替えのモデルと文脈補正
 just ranking                   # モデルと文脈補正を学習し、モデルなし・あり・補正ありで評価する（評価の仕方は docs/spec/evaluation.md）
 just ranking --context-only    # モデルはそのままに、文脈補正だけを学習し直す
+just ranking --measure-only    # モデルも文脈補正もそのままに、検証用・評価用の文書で測り直す
 
 # 入れる
 just take                      # 作ったものを確かめて dictionaries/ に入れる

@@ -100,7 +100,8 @@ additional *names:
 # Train the ranking model into build/dictionaries/base.model on the candidates of build/dictionaries/base-train.tsv,
 # paired with build/dictionaries/base.tsv (build it first), or keep the one there with `--context-only`; train the
 # context residual on top of it into build/dictionaries/base-context.model, choosing its strength by the dev documents
-# (build/ranking-context-strengths.tsv); and measure the eval documents without the model, with it and with the
+# (build/ranking-context-strengths.tsv), or keep both models there and measure the dev documents with them again with
+# `--measure-only`; and measure the eval documents without the model, with it and with the
 # residual too, writing the tables of `just evaluate` with the model as build/ranking-*.tsv and with the residual as
 # build/ranking-context-*.tsv, and again with every additional dictionary of build/dictionaries/train/ after the base
 # (`just additional --train-only` first), writing build/ranking-with*.tsv and build/ranking-context-with*.tsv.

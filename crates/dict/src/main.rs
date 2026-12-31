@@ -373,7 +373,7 @@ usage: kanaemi-dict units
          with --train-only, without what build/dictionaries/base-train.tsv
          gives and from base-train-seen-once.txt into
          build/dictionaries/train/, for evaluate --with
-       kanaemi-dict ranking [--context-only]
+       kanaemi-dict ranking [--context-only | --measure-only]
          train the ranking model on the candidates of
          build/dictionaries/base-train.tsv from the train documents of the
          base and of each field's additional dictionary, write it to
@@ -382,7 +382,9 @@ usage: kanaemi-dict units
          --context-only), then train the context residual on top of it from
          the same documents, choose its strength by the dev documents
          (build/ranking-context-strengths.tsv) and write it to
-         build/dictionaries/base-context.model, and measure the eval
+         build/dictionaries/base-context.model (or keep both models there
+         and measure the dev documents with them again, with
+         --measure-only), and measure the eval
          documents without the model, with it and with the residual too,
          writing the tables of evaluate with the model as
          build/ranking-*.tsv and with the residual as
@@ -527,8 +529,9 @@ fn main() -> ExitCode {
         ["evaluate", "--with", ref names @ ..] if !names.is_empty() => evaluate(names),
         ["additional", "--train-only", ref names @ ..] => build_additional(names, true),
         ["additional", ref names @ ..] => build_additional(names, false),
-        ["ranking"] => train_ranking(false),
-        ["ranking", "--context-only"] => train_ranking(true),
+        ["ranking"] => train_ranking(Ranking::Train),
+        ["ranking", "--context-only"] => train_ranking(Ranking::ContextOnly),
+        ["ranking", "--measure-only"] => train_ranking(Ranking::MeasureOnly),
         ["take"] => take_built(),
         ["dist"] => build_dist(),
         ["check-words"] => check_kept_words(&[]),
@@ -1196,92 +1199,42 @@ fn print_scores(label: &str, evaluation: &Evaluation) {
     );
 }
 
-/// Trains the ranking model on the candidates the dictionary of the train
-/// documents gives and writes it, unless `context_only`, which keeps the
-/// model written before; trains the context residual on top of it from the
-/// same documents, chooses its strength by the dev documents and writes it;
-/// and measures the eval documents without the model, with it, and with the
-/// residual on top of it.
-fn train_ranking(context_only: bool) -> Result<(), Error> {
+/// What `ranking` does before measuring the eval documents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ranking {
+    /// Trains the ranking model, then the context residual on top of it.
+    Train,
+    /// Keeps the ranking model written before and trains the residual.
+    ContextOnly,
+    /// Keeps the model and the residual written before, measuring the dev
+    /// documents with them again.
+    MeasureOnly,
+}
+
+/// Trains the models `mode` says to (see [`train_models`]) or measures the
+/// dev documents with those written before, then measures the eval documents
+/// without the model, with it, and with the residual on top of it.
+fn train_ranking(mode: Ranking) -> Result<(), Error> {
     let dictionary = train_dictionary()?;
     let names = additional_names()?;
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let listed = with_additional_in(TRAIN_ADDITIONAL, dictionary.clone(), &names)?;
-    let additional = &listed[1..];
-    std::fs::create_dir_all(RANKING_WORK).map_err(read_error(RANKING_WORK))?;
-    let base = std::fs::read(BASE.dictionary).map_err(read_error(BASE.dictionary))?;
-    // The fragments the train dictionary counted so, from the same units.
     let established = train_established()?;
-    let fragments = {
-        let mut failure = None;
-        let fragments = fragment_surfaces(
-            read_units(open(UNITS)?)
-                .map_while(|unit| {
-                    unit.map_err(|source| {
-                        failure = Some(Error::Units {
-                            path: UNITS.into(),
-                            source,
-                        })
-                    })
-                    .ok()
-                })
-                .filter(|unit| split_of(&unit.doc_id) == Split::Train)
-                .flat_map(|unit| as_typed(&unit, &established)),
-        );
-        if let Some(failure) = failure {
-            return Err(failure);
+    let (model, context) = match mode {
+        Ranking::MeasureOnly => {
+            let model = Arc::new(open_model()?);
+            let dev = typed_documents(Split::Dev, &established)?;
+            println!("dev documents: {}", dev.len());
+            let context = measure_kept_context(&dev, &dictionary, &model)?;
+            (model, context)
         }
-        fragments
+        Ranking::Train | Ranking::ContextOnly => train_models(
+            mode == Ranking::Train,
+            &dictionary,
+            &listed[1..],
+            &established,
+        )?,
     };
-    println!("fragments: {}", fragments.len());
-    let others =
-        parse_other_readings(&read_to_string(OTHER_READINGS)?).ok_or(Error::MalformedReadings {
-            path: OTHER_READINGS.into(),
-        })?;
-    let teaching = Teaching {
-        dictionary: &dictionary,
-        additional,
-        fragments: &fragments,
-        established: &established,
-    };
-    if !context_only {
-        let (examples, sources) = teach(&teaching, &|engine, units, text| {
-            examples_of_document(engine, units, text, &others)
-        })?;
-        println!("examples: {}", examples.len());
-        let weights =
-            train(&examples, MODEL_BITS, EPOCHS, RATE, 0.0).map_err(|source| Error::Examples {
-                path: examples.path().into(),
-                source,
-            })?;
-        drop(examples);
-        let model_bytes = model_file(MODEL_BITS, &weights);
-        write_atomically(MODEL, |w| {
-            w.write_all(&model_bytes).map_err(write_error(MODEL))
-        })?;
-        write_sources(MODEL, &model_bytes, Some(&base), &sources)?;
-    }
-    let model_bytes = std::fs::read(MODEL).map_err(read_error(MODEL))?;
-    let model = Arc::new(RankingModel::open(MODEL).map_err(|source| Error::Model {
-        path: MODEL.into(),
-        source,
-    })?);
-    let base_scores = BaseScores::open(MODEL).map_err(read_error(MODEL))?;
-    let (examples, sources) = teach(&teaching, &|engine, units, text| {
-        residual_examples_of_document(engine, &base_scores, units, text, &others, RESIDUAL_BITS)
-    })?;
-    println!("residual examples: {}", examples.len());
-    let weights =
-        train(&examples, RESIDUAL_BITS, EPOCHS, RATE, RESIDUAL_RIDGE).map_err(|source| {
-            Error::Examples {
-                path: examples.path().into(),
-                source,
-            }
-        })?;
-    drop(examples);
-    let dev = typed_documents(Split::Dev, &established)?;
-    println!("dev documents: {}", dev.len());
-    let context = choose_context(&dev, &dictionary, &model, &model_bytes, &weights, &sources)?;
     let docs = typed_documents(Split::Eval, &established)?;
     let agreed = agreed_readings(&docs)?;
     let agreed = |unit: &Unit| agrees(&agreed, unit);
@@ -1332,6 +1285,146 @@ fn train_ranking(context_only: bool) -> Result<(), Error> {
         );
     }
     Ok(())
+}
+
+fn open_model() -> Result<RankingModel, Error> {
+    RankingModel::open(MODEL).map_err(|source| Error::Model {
+        path: MODEL.into(),
+        source,
+    })
+}
+
+/// Measures the `dev` documents with `model` alone and with the context
+/// residual kept at [`CONTEXT_MODEL`] on top of it, when there is one,
+/// printing how many units come first with each, by the kind of document;
+/// gives the residual, to measure the eval documents with it.
+fn measure_kept_context(
+    dev: &[EvalDocument],
+    dictionary: &Arc<TextDictionary>,
+    model: &Arc<RankingModel>,
+) -> Result<Option<Arc<ContextModel>>, Error> {
+    let dictionaries = std::slice::from_ref(dictionary);
+    let nobody = |_: &Unit| false;
+    let base = evaluate_documents(dev, dictionaries, Models::ranking(model), &nobody);
+    let base_all = base.all().total();
+    println!(
+        "dev documents with the model: first {} of {} units",
+        base_all.first, base_all.units
+    );
+    if !std::path::Path::new(CONTEXT_MODEL).exists() {
+        println!("no context residual at {CONTEXT_MODEL}");
+        return Ok(None);
+    }
+    let context = Arc::new(
+        ContextModel::open(CONTEXT_MODEL).map_err(|source| Error::Model {
+            path: CONTEXT_MODEL.into(),
+            source,
+        })?,
+    );
+    let with = evaluate_documents(
+        dev,
+        dictionaries,
+        Models::with_context(model, &context),
+        &nobody,
+    );
+    let all = with.all().total();
+    println!(
+        "dev documents with the residual kept: first {} ({:+})",
+        all.first,
+        all.first as i64 - base_all.first as i64
+    );
+    for (kind, tallies) in &with.by_kind {
+        let first = tallies.total().first;
+        let before = base.by_kind.get(kind).map_or(0, |t| t.total().first);
+        println!(
+            "  {kind}: first {first} ({:+})",
+            first as i64 - before as i64
+        );
+    }
+    Ok(Some(context))
+}
+
+/// Trains the ranking model on the candidates the dictionary of the train
+/// documents gives and writes it, when `train_model`, or keeps the model
+/// written before; then trains the context residual on top of it from the
+/// same documents, chooses its strength by the dev documents and writes it.
+fn train_models(
+    train_model: bool,
+    dictionary: &Arc<TextDictionary>,
+    additional: &[Arc<TextDictionary>],
+    established: &Established,
+) -> Result<(Arc<RankingModel>, Option<Arc<ContextModel>>), Error> {
+    std::fs::create_dir_all(RANKING_WORK).map_err(read_error(RANKING_WORK))?;
+    let base = std::fs::read(BASE.dictionary).map_err(read_error(BASE.dictionary))?;
+    // The fragments the train dictionary counted so, from the same units.
+    let fragments = {
+        let mut failure = None;
+        let fragments = fragment_surfaces(
+            read_units(open(UNITS)?)
+                .map_while(|unit| {
+                    unit.map_err(|source| {
+                        failure = Some(Error::Units {
+                            path: UNITS.into(),
+                            source,
+                        })
+                    })
+                    .ok()
+                })
+                .filter(|unit| split_of(&unit.doc_id) == Split::Train)
+                .flat_map(|unit| as_typed(&unit, established)),
+        );
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        fragments
+    };
+    println!("fragments: {}", fragments.len());
+    let others =
+        parse_other_readings(&read_to_string(OTHER_READINGS)?).ok_or(Error::MalformedReadings {
+            path: OTHER_READINGS.into(),
+        })?;
+    let teaching = Teaching {
+        dictionary,
+        additional,
+        fragments: &fragments,
+        established,
+    };
+    if train_model {
+        let (examples, sources) = teach(&teaching, &|engine, units, text| {
+            examples_of_document(engine, units, text, &others)
+        })?;
+        println!("examples: {}", examples.len());
+        let weights =
+            train(&examples, MODEL_BITS, EPOCHS, RATE, 0.0).map_err(|source| Error::Examples {
+                path: examples.path().into(),
+                source,
+            })?;
+        drop(examples);
+        let model_bytes = model_file(MODEL_BITS, &weights);
+        write_atomically(MODEL, |w| {
+            w.write_all(&model_bytes).map_err(write_error(MODEL))
+        })?;
+        write_sources(MODEL, &model_bytes, Some(&base), &sources)?;
+    }
+    let model_bytes = std::fs::read(MODEL).map_err(read_error(MODEL))?;
+    let model = Arc::new(open_model()?);
+    let base_scores = BaseScores::open(MODEL).map_err(read_error(MODEL))?;
+    let (examples, sources) = teach(&teaching, &|engine, units, text| {
+        residual_examples_of_document(engine, &base_scores, units, text, &others, RESIDUAL_BITS)
+    })?;
+    println!("residual examples: {}", examples.len());
+    let weights =
+        train(&examples, RESIDUAL_BITS, EPOCHS, RATE, RESIDUAL_RIDGE).map_err(|source| {
+            Error::Examples {
+                path: examples.path().into(),
+                source,
+            }
+        })?;
+    drop(examples);
+    let dev = typed_documents(Split::Dev, established)?;
+    println!("dev documents: {}", dev.len());
+    let context = choose_context(&dev, dictionary, &model, &model_bytes, &weights, &sources)?;
+    Ok((model, context))
 }
 
 /// The examples `make` gives of the train documents of the base and of each
