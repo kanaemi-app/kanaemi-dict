@@ -267,9 +267,19 @@ const RESIDUAL_BITS: u8 = 22;
 const RESIDUAL_RIDGE: f32 = 0.1;
 /// The strengths of the residual tried on the dev documents, in order.
 const STRENGTHS: [f32; 8] = [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
+/// The dev documents choose the strength with the base model's own-commit
+/// history features at their full weight, so that the choice measures the
+/// residual alone.
+const FULL_HISTORY: f32 = 1.0;
+/// The residual ships at this many times the strength the dev documents
+/// choose, with [`HISTORY_SCALE`] on the base model's own-commit history
+/// features: the context is to win over the field's own commits more often
+/// than the dev documents alone would have it (see
+/// docs/adr/20261231-ship-the-residual-at-twice-the-chosen-strength-and-a-quarter-of-the-history.md).
+const SHIPPED_STRENGTH_TIMES: f32 = 2.0;
 /// What Kanaemi multiplies the base model's own-commit history features by
 /// while the residual is on, written into the residual's file.
-const HISTORY_SCALE: f32 = 1.0;
+const HISTORY_SCALE: f32 = 0.25;
 /// Documents become examples a block at a time; a block closes once its units
 /// reach this many or its text [`BLOCK_BYTES`], and training holds one block
 /// at a time.
@@ -1644,7 +1654,7 @@ fn choose_context(
     for strength in STRENGTHS {
         let scaled = weights.iter().map(|w| w * strength).collect();
         let context = Arc::new(
-            ContextModel::from_weights(model, RESIDUAL_BITS, scaled, HISTORY_SCALE)
+            ContextModel::from_weights(model, RESIDUAL_BITS, scaled, FULL_HISTORY)
                 .map_err(context_error)?,
         );
         let evaluation = evaluate_documents(
@@ -1682,14 +1692,17 @@ fn choose_context(
         );
         return Ok(None);
     };
-    let bytes = context_model_file(model, RESIDUAL_BITS, weights, strength, HISTORY_SCALE)
+    let shipped = strength * SHIPPED_STRENGTH_TIMES;
+    let bytes = context_model_file(model, RESIDUAL_BITS, weights, shipped, HISTORY_SCALE)
         .map_err(context_error)?;
     write_atomically(CONTEXT_MODEL, |w| {
         w.write_all(&bytes).map_err(write_error(CONTEXT_MODEL))
     })?;
     write_sources(CONTEXT_MODEL, &bytes, Some(model_bytes), sources)?;
     let context = ContextModel::open(CONTEXT_MODEL).map_err(context_error)?;
-    println!("residual strength {strength}, strengths: {CONTEXT_STRENGTHS}");
+    println!(
+        "residual strength {strength}, written at {shipped} with history scale {HISTORY_SCALE}, strengths: {CONTEXT_STRENGTHS}"
+    );
     Ok(Some(Arc::new(context)))
 }
 

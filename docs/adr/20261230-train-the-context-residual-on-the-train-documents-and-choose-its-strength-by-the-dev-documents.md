@@ -1,6 +1,6 @@
 # 文脈補正は、並べ替えのモデルと同じ学習用の文書で学習し、強さを検証用の文書で選ぶ
 
-状態：採用
+状態：採用（配る補正に掛ける強さと確定履歴の倍率は `20261231-ship-the-residual-at-twice-the-chosen-strength-and-a-quarter-of-the-history.md` が置き換える。学習と強さの選び方はそのまま）
 
 ## 背景
 
