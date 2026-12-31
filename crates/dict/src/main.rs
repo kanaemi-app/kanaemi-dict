@@ -11,31 +11,32 @@ use std::sync::Arc;
 
 use kanaemi_dict::{
     AddedReading, AddedReadingUse, AddedReadingsError, Agreement, Analyzer, AnalyzerError,
-    BASE_LABEL, Base, ChainCounter, ChainWords, Class, Corrections, CorrectionsError, CutError,
-    Dictionary, DistError, DocumentsError, Established, EvalDocument, EvalDocumentsError,
-    Evaluation, ExampleFile, Examples, KanaReadingsError, KanjiError, OtherReadings, Readings,
+    BASE_LABEL, Base, BaseScores, ChainCounter, ChainWords, Class, Corrections, CorrectionsError,
+    CutError, Dictionary, DistError, DocumentsError, Established, EvalDocument, EvalDocumentsError,
+    Evaluation, ExampleFile, Examples, KanaReadingsError, KanjiError, Models, Readings,
     ReadingsError, RejectedLines, Split, TitleReadings, TitlesError, UnidicError, UnidicReadings,
     UnidicWord, Unit, UnitsError, WordCase, WordCasesError, WordResult, WordScore, WriteError,
-    agreement, as_counted, as_typed, check_words, clans, common_words, compound_parts,
-    conjugating_words, correction_uses, correction_uses_tsv, counted_questions, counted_reading,
-    counted_voicings, counted_words, counter_words, cut_documents, dictionary_lines, document_ids,
-    document_sources, document_texts, each_document_with_units, engine_with, eval_documents,
-    evaluate_documents, examples_of_document, excluded_readings, field_dictionary,
-    fragment_surfaces, gather, is_word, items_counting_small_numbers, kana_number_lines,
-    kanji_entries, keys_diff_tsv, listed_dictionary, loss_reasons_tsv, mismatches_tsv,
-    miss_reasons_tsv, model_file, mozc_emoji, mozc_emoticons, mozc_readings, mozc_symbols,
-    name_readings, nihon_readings, okurigana_dictionary, other_readings_tsv, parse_added_readings,
-    parse_check_cases, parse_corrections, parse_kana_readings, parse_other_readings,
-    parse_word_cases, paths_of, person_dictionary, place_dictionary, place_names, plain_words,
-    read_chain_words, read_names, read_title_entries, read_titles, read_titles_of, read_units,
-    reading_form, sample_tsv, shared_readings, sources_file, split_of, station_dictionary, take,
-    text_units, title_entries, train, turn_of, turned, typed_by_analyzer, typed_units,
-    unihan_readings, unmet_checks_tsv, unnamed_entries, unnamed_tsv, unnamed_words,
-    wikidata_mismatches, wikidata_people, wikidata_readings, wikidata_stations,
-    with_people_read_by_leads, word_misses_tsv, word_scores_tsv, write_atomically,
-    write_kana_readings, year_dictionary,
+    agreement, as_counted, as_typed, check_words, choose_strength, clans, common_words,
+    compound_parts, conjugating_words, context_model_file, correction_uses, correction_uses_tsv,
+    counted_questions, counted_reading, counted_voicings, counted_words, counter_words,
+    cut_documents, dictionary_lines, document_ids, document_sources, document_texts,
+    each_document_with_units, engine_with, evaluate_documents, examples_of_document,
+    excluded_readings, field_dictionary, fragment_surfaces, gather, is_word,
+    items_counting_small_numbers, kana_number_lines, kanji_entries, keys_diff_tsv,
+    listed_dictionary, loss_reasons_tsv, mismatches_tsv, miss_reasons_tsv, model_file, mozc_emoji,
+    mozc_emoticons, mozc_readings, mozc_symbols, name_readings, nihon_readings,
+    okurigana_dictionary, other_readings_tsv, parse_added_readings, parse_check_cases,
+    parse_corrections, parse_kana_readings, parse_other_readings, parse_word_cases, paths_of,
+    person_dictionary, place_dictionary, place_names, plain_words, read_chain_words, read_names,
+    read_title_entries, read_titles, read_titles_of, read_units, reading_form,
+    residual_examples_of_document, sample_tsv, shared_readings, sources_file, split_documents,
+    split_of, station_dictionary, take, text_units, title_entries, train, turn_of, turned,
+    typed_by_analyzer, typed_units, unihan_readings, unmet_checks_tsv, unnamed_entries,
+    unnamed_tsv, unnamed_words, wikidata_mismatches, wikidata_people, wikidata_readings,
+    wikidata_stations, with_people_read_by_leads, word_misses_tsv, word_scores_tsv,
+    write_atomically, write_kana_readings, year_dictionary,
 };
-use kanaemi_engine::{Engine, RankingModel, TextDictionary};
+use kanaemi_engine::{ContextModel, Engine, RankingModel, TextDictionary};
 use rayon::prelude::*;
 
 const SYSTEM_DICTIONARY: &str = "build/sudachi/system_full.dic";
@@ -219,12 +220,49 @@ const RANKING_WITH_ADDITIONAL: EvaluationOutputs = EvaluationOutputs {
     kana_misses: "build/ranking-with-kana-misses.tsv",
     kana_losses: "build/ranking-with-kana-losses.tsv",
 };
+/// The context residual on top of the ranking model, paired with it.
+const CONTEXT_MODEL: &str = "build/dictionaries/base-context.model";
+/// How the dev documents came out with the residual at each strength tried.
+const CONTEXT_STRENGTHS: &str = "build/ranking-context-strengths.tsv";
+/// [`RANKING_EVALUATION`] with the context residual on top of the model.
+const RANKING_CONTEXT: EvaluationOutputs = EvaluationOutputs {
+    scores: "build/ranking-context-evaluation.tsv",
+    misses: "build/ranking-context-misses.tsv",
+    losses: "build/ranking-context-losses.tsv",
+    keys: "build/ranking-context-keys.tsv",
+    previous_keys: "build/ranking-context-keys.previous.tsv",
+    diff: "build/ranking-context-diff.tsv",
+    missing_sample: None,
+    chains: "build/ranking-context-chains.tsv",
+    kana_misses: "build/ranking-context-kana-misses.tsv",
+    kana_losses: "build/ranking-context-kana-losses.tsv",
+};
+/// [`RANKING_CONTEXT`] with every additional dictionary after the base.
+const RANKING_CONTEXT_WITH_ADDITIONAL: EvaluationOutputs = EvaluationOutputs {
+    scores: "build/ranking-context-with.tsv",
+    misses: "build/ranking-context-with-misses.tsv",
+    losses: "build/ranking-context-with-losses.tsv",
+    keys: "build/ranking-context-with-keys.tsv",
+    previous_keys: "build/ranking-context-with-keys.previous.tsv",
+    diff: "build/ranking-context-with-diff.tsv",
+    missing_sample: None,
+    chains: "build/ranking-context-with-chains.tsv",
+    kana_misses: "build/ranking-context-with-kana-misses.tsv",
+    kana_losses: "build/ranking-context-with-kana-losses.tsv",
+};
 /// Where the training examples wait, in a file of each run's own, while the
 /// model trains.
 const RANKING_WORK: &str = "build/ranking";
 const MODEL_BITS: u8 = 22;
 const EPOCHS: usize = 3;
 const RATE: f32 = 0.05;
+/// The residual's weight places, the most a context model file holds.
+const RESIDUAL_BITS: u8 = 22;
+/// The residual is learned from the same examples the base already fits, so
+/// a feature seen a few times is kept from making up for them alone.
+const RESIDUAL_RIDGE: f32 = 0.1;
+/// The strengths of the residual tried on the dev documents, in order.
+const STRENGTHS: [f32; 8] = [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
 /// Documents become examples a block at a time; a block closes once its units
 /// reach this many or its text [`BLOCK_BYTES`], and training holds one block
 /// at a time.
@@ -242,8 +280,10 @@ const CHECK_WORD_MISSES: &str = "build/check-words-misses.tsv";
 /// meet go.
 const CHECKS: &str = "evaluation/checks.tsv";
 const CHECK_LIST: &str = "build/check-list.tsv";
-/// The model that ships with the base dictionary.
+/// The model that ships with the base dictionary, and the context residual
+/// that ships on top of it when there is one.
 const KEPT_MODEL: &str = "dictionaries/base.model";
+const KEPT_CONTEXT_MODEL: &str = "dictionaries/base-context.model";
 const CHECK_SAMPLE: &str = "build/check-sample.tsv";
 /// The readings of Wikidata's items, which `scripts/wikidata.ts` writes, and
 /// the words of the base dictionary that read none of their ways.
@@ -333,16 +373,22 @@ usage: kanaemi-dict units
          with --train-only, without what build/dictionaries/base-train.tsv
          gives and from base-train-seen-once.txt into
          build/dictionaries/train/, for evaluate --with
-       kanaemi-dict ranking
+       kanaemi-dict ranking [--context-only]
          train the ranking model on the candidates of
          build/dictionaries/base-train.tsv from the train documents of the
          base and of each field's additional dictionary, write it to
          build/dictionaries/base.model paired with
-         build/dictionaries/base.tsv, and measure the eval documents
-         without and with it, writing the tables of evaluate with it as
-         build/ranking-*.tsv, and again with every additional dictionary of
-         build/dictionaries/train/ after the base, writing
-         build/ranking-with*.tsv
+         build/dictionaries/base.tsv (or keep the one there, with
+         --context-only), then train the context residual on top of it from
+         the same documents, choose its strength by the dev documents
+         (build/ranking-context-strengths.tsv) and write it to
+         build/dictionaries/base-context.model, and measure the eval
+         documents without the model, with it and with the residual too,
+         writing the tables of evaluate with the model as
+         build/ranking-*.tsv and with the residual as
+         build/ranking-context-*.tsv, and again with every additional
+         dictionary of build/dictionaries/train/ after the base, writing
+         build/ranking-with*.tsv and build/ranking-context-with*.tsv
        kanaemi-dict take
          put the dictionaries and the model of build/dictionaries/ that have
          a sources record into dictionaries/ in place of those there, once
@@ -353,7 +399,8 @@ usage: kanaemi-dict units
        kanaemi-dict check-words
          convert the words of evaluation/words.tsv and the checks of
          evaluation/checks.tsv with the base dictionary of dictionaries/,
-         without and with its model, and write the scores per category to
+         without its model, with it, and with its context residual too when
+         there is one, and write the scores per category to
          build/check-words.tsv, the words not offered or not first after
          their text to build/check-words-misses.tsv, and the checks not met
          to build/check-list.tsv
@@ -480,7 +527,8 @@ fn main() -> ExitCode {
         ["evaluate", "--with", ref names @ ..] if !names.is_empty() => evaluate(names),
         ["additional", "--train-only", ref names @ ..] => build_additional(names, true),
         ["additional", ref names @ ..] => build_additional(names, false),
-        ["ranking"] => train_ranking(),
+        ["ranking"] => train_ranking(false),
+        ["ranking", "--context-only"] => train_ranking(true),
         ["take"] => take_built(),
         ["dist"] => build_dist(),
         ["check-words"] => check_kept_words(&[]),
@@ -929,9 +977,11 @@ fn evaluate(with: &[&str]) -> Result<(), Error> {
         (&WITH_ADDITIONAL, WITH_ADDITIONAL_REASONS)
     };
     let dictionaries = with_additional_in(TRAIN_ADDITIONAL, train_dictionary()?, with)?;
-    let docs = typed_eval_documents(&train_established()?)?;
+    let docs = typed_documents(Split::Eval, &train_established()?)?;
     let agreed = agreed_readings(&docs)?;
-    let evaluation = evaluate_documents(&docs, &dictionaries, None, &|unit| agrees(&agreed, unit));
+    let evaluation = evaluate_documents(&docs, &dictionaries, Models::default(), &|unit| {
+        agrees(&agreed, unit)
+    });
     print_scores("", &evaluation);
     write_evaluation(outputs, &evaluation)?;
     let engine = engine_with(&dictionaries);
@@ -1040,10 +1090,10 @@ fn train_established() -> Result<Established, Error> {
     established_words(|doc_id| split_of(doc_id) == Split::Train)
 }
 
-/// The eval documents with their units as the evaluation types them (see
-/// [`typed_by_analyzer`]).
-fn typed_eval_documents(established: &Established) -> Result<Vec<EvalDocument>, Error> {
-    let mut docs = eval_documents(open(UNITS)?, open(DOCS)?)?;
+/// The documents of `split` with their units as the evaluation types them
+/// (see [`typed_by_analyzer`]).
+fn typed_documents(split: Split, established: &Established) -> Result<Vec<EvalDocument>, Error> {
+    let mut docs = split_documents(open(UNITS)?, open(DOCS)?, split)?;
     let words = {
         let mut words = ChainWords::default();
         for path in CHAIN_WORDS {
@@ -1147,20 +1197,18 @@ fn print_scores(label: &str, evaluation: &Evaluation) {
 }
 
 /// Trains the ranking model on the candidates the dictionary of the train
-/// documents gives, writes it, and measures the eval documents without and
-/// with it.
-fn train_ranking() -> Result<(), Error> {
+/// documents gives and writes it, unless `context_only`, which keeps the
+/// model written before; trains the context residual on top of it from the
+/// same documents, chooses its strength by the dev documents and writes it;
+/// and measures the eval documents without the model, with it, and with the
+/// residual on top of it.
+fn train_ranking(context_only: bool) -> Result<(), Error> {
     let dictionary = train_dictionary()?;
     let names = additional_names()?;
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let listed = with_additional_in(TRAIN_ADDITIONAL, dictionary.clone(), &names)?;
     let additional = &listed[1..];
-    let examples_path = format!("{RANKING_WORK}/examples-{}.bin", std::process::id());
     std::fs::create_dir_all(RANKING_WORK).map_err(read_error(RANKING_WORK))?;
-    let mut examples = ExampleFile::create(&examples_path).map_err(|source| Error::Examples {
-        path: examples_path.clone().into(),
-        source,
-    })?;
     let base = std::fs::read(BASE.dictionary).map_err(read_error(BASE.dictionary))?;
     // The fragments the train dictionary counted so, from the same units.
     let established = train_established()?;
@@ -1190,6 +1238,115 @@ fn train_ranking() -> Result<(), Error> {
         parse_other_readings(&read_to_string(OTHER_READINGS)?).ok_or(Error::MalformedReadings {
             path: OTHER_READINGS.into(),
         })?;
+    let teaching = Teaching {
+        dictionary: &dictionary,
+        additional,
+        fragments: &fragments,
+        established: &established,
+    };
+    if !context_only {
+        let (examples, sources) = teach(&teaching, &|engine, units, text| {
+            examples_of_document(engine, units, text, &others)
+        })?;
+        println!("examples: {}", examples.len());
+        let weights =
+            train(&examples, MODEL_BITS, EPOCHS, RATE, 0.0).map_err(|source| Error::Examples {
+                path: examples.path().into(),
+                source,
+            })?;
+        drop(examples);
+        let model_bytes = model_file(MODEL_BITS, &weights);
+        write_atomically(MODEL, |w| {
+            w.write_all(&model_bytes).map_err(write_error(MODEL))
+        })?;
+        write_sources(MODEL, &model_bytes, Some(&base), &sources)?;
+    }
+    let model_bytes = std::fs::read(MODEL).map_err(read_error(MODEL))?;
+    let model = Arc::new(RankingModel::open(MODEL).map_err(|source| Error::Model {
+        path: MODEL.into(),
+        source,
+    })?);
+    let base_scores = BaseScores::open(MODEL).map_err(read_error(MODEL))?;
+    let (examples, sources) = teach(&teaching, &|engine, units, text| {
+        residual_examples_of_document(engine, &base_scores, units, text, &others, RESIDUAL_BITS)
+    })?;
+    println!("residual examples: {}", examples.len());
+    let weights =
+        train(&examples, RESIDUAL_BITS, EPOCHS, RATE, RESIDUAL_RIDGE).map_err(|source| {
+            Error::Examples {
+                path: examples.path().into(),
+                source,
+            }
+        })?;
+    drop(examples);
+    let dev = typed_documents(Split::Dev, &established)?;
+    println!("dev documents: {}", dev.len());
+    let context = choose_context(&dev, &dictionary, &model, &model_bytes, &weights, &sources)?;
+    let docs = typed_documents(Split::Eval, &established)?;
+    let agreed = agreed_readings(&docs)?;
+    let agreed = |unit: &Unit| agrees(&agreed, unit);
+    let runs = [
+        (
+            "",
+            std::slice::from_ref(&dictionary),
+            &RANKING_EVALUATION,
+            &RANKING_CONTEXT,
+        ),
+        (
+            "with the additional dictionaries, ",
+            &listed[..],
+            &RANKING_WITH_ADDITIONAL,
+            &RANKING_CONTEXT_WITH_ADDITIONAL,
+        ),
+    ];
+    for (label, dictionaries, outputs, context_outputs) in runs {
+        print_scores(
+            &format!("{label}without the model: "),
+            &evaluate_documents(&docs, dictionaries, Models::default(), &agreed),
+        );
+        let with = evaluate_documents(&docs, dictionaries, Models::ranking(&model), &agreed);
+        print_scores(&format!("{label}with the model: "), &with);
+        write_evaluation(outputs, &with)?;
+        if let Some(context) = &context {
+            let with = evaluate_documents(
+                &docs,
+                dictionaries,
+                Models::with_context(&model, context),
+                &agreed,
+            );
+            print_scores(
+                &format!("{label}with the model and the context residual: "),
+                &with,
+            );
+            write_evaluation(context_outputs, &with)?;
+        }
+    }
+    println!(
+        "out: {MODEL}, evaluation: {} (with the additional dictionaries {})",
+        RANKING_EVALUATION.scores, RANKING_WITH_ADDITIONAL.scores
+    );
+    if context.is_some() {
+        println!(
+            "out: {CONTEXT_MODEL}, evaluation: {} (with the additional dictionaries {})",
+            RANKING_CONTEXT.scores, RANKING_CONTEXT_WITH_ADDITIONAL.scores
+        );
+    }
+    Ok(())
+}
+
+/// The examples `make` gives of the train documents of the base and of each
+/// field's additional dictionary, in a file of this run's own under
+/// [`RANKING_WORK`], with the source IDs of the documents they were made
+/// from and of the analyzer's dictionaries.
+fn teach(
+    teaching: &Teaching,
+    make: &(dyn Fn(&Engine, &[Unit], &str) -> Examples + Sync),
+) -> Result<(ExampleFile, BTreeSet<String>), Error> {
+    let examples_path = format!("{RANKING_WORK}/examples-{}.bin", std::process::id());
+    let mut examples = ExampleFile::create(&examples_path).map_err(|source| Error::Examples {
+        path: examples_path.clone().into(),
+        source,
+    })?;
     let mut taken: HashSet<String> = HashSet::new();
     let mut sources = BTreeSet::from(ANALYZER_SOURCES.map(String::from));
     let mut add = |units: &str, docs: &str, budget: usize| -> Result<(), Error> {
@@ -1198,13 +1355,8 @@ fn train_ranking() -> Result<(), Error> {
             docs,
             budget,
             &taken,
-            &Teaching {
-                dictionary: &dictionary,
-                additional,
-                fragments: &fragments,
-                established: &established,
-                others: &others,
-            },
+            teaching,
+            make,
             &mut examples,
             &mut sources,
         )?;
@@ -1221,47 +1373,112 @@ fn train_ranking() -> Result<(), Error> {
             FIELD_UNITS,
         )?;
     }
-    println!("examples: {}", examples.len());
-    let weights = train(&examples, MODEL_BITS, EPOCHS, RATE).map_err(|source| Error::Examples {
-        path: examples_path.clone().into(),
+    Ok((examples, sources))
+}
+
+/// Chooses the strength of the residual `weights` by the `dev` documents
+/// converted with `dictionary` and `model` (see [`choose_strength`]),
+/// writing how each strength came out to [`CONTEXT_STRENGTHS`], and writes
+/// the residual at that strength as the context model paired with the
+/// model's `model_bytes`, with the `sources` it was learned from. No
+/// strength chosen, no context model is left.
+fn choose_context(
+    dev: &[EvalDocument],
+    dictionary: &Arc<TextDictionary>,
+    model: &Arc<RankingModel>,
+    model_bytes: &[u8],
+    weights: &[f32],
+    sources: &BTreeSet<String>,
+) -> Result<Option<Arc<ContextModel>>, Error> {
+    let context_error = |source| Error::Model {
+        path: CONTEXT_MODEL.into(),
         source,
-    })?;
-    drop(examples);
-    let model_bytes = model_file(MODEL_BITS, &weights);
-    write_atomically(MODEL, |w| {
-        w.write_all(&model_bytes).map_err(write_error(MODEL))
-    })?;
-    write_sources(MODEL, &model_bytes, Some(&base), &sources)?;
-    let model = RankingModel::open(MODEL).map_err(|source| Error::Model {
-        path: MODEL.into(),
-        source,
-    })?;
-    let docs = typed_eval_documents(&established)?;
-    let agreed = agreed_readings(&docs)?;
-    let agreed = |unit: &Unit| agrees(&agreed, unit);
-    let model = Arc::new(model);
-    let runs = [
-        ("", std::slice::from_ref(&dictionary), &RANKING_EVALUATION),
-        (
-            "with the additional dictionaries, ",
-            &listed[..],
-            &RANKING_WITH_ADDITIONAL,
-        ),
-    ];
-    for (label, dictionaries, outputs) in runs {
-        print_scores(
-            &format!("{label}without the model: "),
-            &evaluate_documents(&docs, dictionaries, None, &agreed),
-        );
-        let with = evaluate_documents(&docs, dictionaries, Some(&model), &agreed);
-        print_scores(&format!("{label}with the model: "), &with);
-        write_evaluation(outputs, &with)?;
-    }
+    };
+    let firsts = |evaluation: &Evaluation| -> BTreeMap<String, u64> {
+        evaluation
+            .by_kind
+            .iter()
+            .map(|(kind, tallies)| (kind.clone(), tallies.total().first))
+            .collect()
+    };
+    let dictionaries = std::slice::from_ref(dictionary);
+    let nobody = |_: &Unit| false;
+    let mut tsv = String::from("strength\tkind\tunits\tfirst\tbest_first\tloss\n");
+    let mut record = |strength: f32, evaluation: &Evaluation| {
+        let all = evaluation.all();
+        for (kind, tallies) in evaluation
+            .by_kind
+            .iter()
+            .map(|(kind, tallies)| (kind.as_str(), tallies))
+            .chain([("all", &all)])
+        {
+            let s = tallies.total();
+            tsv.push_str(&format!(
+                "{strength}\t{kind}\t{}\t{}\t{}\t{}\n",
+                s.units,
+                s.first,
+                s.best_first,
+                s.loss()
+            ));
+        }
+        all.total()
+    };
+    let base = evaluate_documents(dev, dictionaries, Models::ranking(model), &nobody);
+    let base_all = record(0.0, &base);
     println!(
-        "out: {MODEL}, evaluation: {} (with the additional dictionaries {})",
-        RANKING_EVALUATION.scores, RANKING_WITH_ADDITIONAL.scores
+        "dev documents with the model: first {} of {} units",
+        base_all.first, base_all.units
     );
-    Ok(())
+    let mut tried = Vec::new();
+    for strength in STRENGTHS {
+        let scaled = weights.iter().map(|w| w * strength).collect();
+        let context = Arc::new(
+            ContextModel::from_weights(model, RESIDUAL_BITS, scaled).map_err(context_error)?,
+        );
+        let evaluation = evaluate_documents(
+            dev,
+            dictionaries,
+            Models::with_context(model, &context),
+            &nobody,
+        );
+        let all = record(strength, &evaluation);
+        println!(
+            "dev documents with the residual at {strength}: first {} ({:+})",
+            all.first,
+            all.first as i64 - base_all.first as i64
+        );
+        tried.push((strength, firsts(&evaluation)));
+    }
+    write_atomically(CONTEXT_STRENGTHS, |w| {
+        w.write_all(tsv.as_bytes())
+            .map_err(write_error(CONTEXT_STRENGTHS))
+    })?;
+    let Some(strength) = choose_strength(&firsts(&base), &tried) else {
+        for path in [CONTEXT_MODEL, &format!("{CONTEXT_MODEL}.sources.txt")] {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(Error::Remove {
+                        path: path.into(),
+                        source: e,
+                    });
+                }
+                _ => {}
+            }
+        }
+        println!(
+            "no strength of the residual gets more dev units first without a kind losing: no context model, strengths: {CONTEXT_STRENGTHS}"
+        );
+        return Ok(None);
+    };
+    let bytes =
+        context_model_file(model, RESIDUAL_BITS, weights, strength).map_err(context_error)?;
+    write_atomically(CONTEXT_MODEL, |w| {
+        w.write_all(&bytes).map_err(write_error(CONTEXT_MODEL))
+    })?;
+    write_sources(CONTEXT_MODEL, &bytes, Some(model_bytes), sources)?;
+    let context = ContextModel::open(CONTEXT_MODEL).map_err(context_error)?;
+    println!("residual strength {strength}, strengths: {CONTEXT_STRENGTHS}");
+    Ok(Some(Arc::new(context)))
 }
 
 /// Every additional dictionary set up under additional/, in the order of
@@ -1311,18 +1528,19 @@ struct Teaching<'a> {
     additional: &'a [Arc<TextDictionary>],
     fragments: &'a HashSet<String>,
     established: &'a Established,
-    others: &'a OtherReadings,
 }
 
-/// Adds the examples of the train documents of `units` and `docs` that are
-/// not `taken`, until their units reach `budget`, a block at a time, and to
-/// `sources` their source IDs; returns the doc IDs added.
+/// Adds the examples `make` gives of the train documents of `units` and
+/// `docs` that are not `taken`, until their units reach `budget`, a block at
+/// a time, and to `sources` their source IDs; returns the doc IDs added.
+#[allow(clippy::too_many_arguments)]
 fn add_examples(
     units: &str,
     docs: &str,
     budget: usize,
     taken: &HashSet<String>,
     teaching: &Teaching,
+    make: &(dyn Fn(&Engine, &[Unit], &str) -> Examples + Sync),
     examples: &mut ExampleFile,
     sources: &mut BTreeSet<String>,
 ) -> Result<Vec<String>, Error> {
@@ -1344,7 +1562,7 @@ fn add_examples(
                     teaching.fragments,
                     teaching.established,
                 );
-                examples_of_document(engine, &units, &doc.text, teaching.others)
+                make(engine, &units, &doc.text)
             })
             .collect();
         let mut block = Examples::default();
@@ -1424,25 +1642,37 @@ fn take_built() -> Result<(), Error> {
 }
 
 /// Converts the word set and the checks with the base dictionary that ships
-/// and the built additional dictionaries `with` after it, without and with
-/// its model.
+/// and the built additional dictionaries `with` after it, without its model,
+/// with it, and with the context residual on top of it when one ships.
 fn check_kept_words(with: &[&str]) -> Result<(), Error> {
     let dictionaries = with_additional(parsed_dictionary(&format!("{KEPT}/base.tsv"))?, with)?;
-    let model = RankingModel::open(KEPT_MODEL).map_err(|source| Error::Model {
-        path: KEPT_MODEL.into(),
-        source,
-    })?;
-    check_words_with(
-        &dictionaries,
-        &[("off", None), ("on", Some(Arc::new(model)))],
-    )
+    let model = Arc::new(
+        RankingModel::open(KEPT_MODEL).map_err(|source| Error::Model {
+            path: KEPT_MODEL.into(),
+            source,
+        })?,
+    );
+    let context = std::path::Path::new(KEPT_CONTEXT_MODEL)
+        .exists()
+        .then(|| ContextModel::open(KEPT_CONTEXT_MODEL))
+        .transpose()
+        .map_err(|source| Error::Model {
+            path: KEPT_CONTEXT_MODEL.into(),
+            source,
+        })?
+        .map(Arc::new);
+    let mut models = vec![("off", Models::default()), ("on", Models::ranking(&model))];
+    if let Some(context) = &context {
+        models.push(("context", Models::with_context(&model, context)));
+    }
+    check_words_with(&dictionaries, &models)
 }
 
 /// [`check_kept_words`] with the base dictionary just built, which has no
 /// model paired with it until the model is trained again.
 fn check_built_words(with: &[&str]) -> Result<(), Error> {
     let dictionaries = with_additional(parsed_dictionary(BASE.dictionary)?, with)?;
-    check_words_with(&dictionaries, &[("off", None)])
+    check_words_with(&dictionaries, &[("off", Models::default())])
 }
 
 /// `base` followed by the additional dictionaries `names` built under
@@ -1471,7 +1701,7 @@ fn with_additional_in(
 /// of `models`, labeled, and writes their tables.
 fn check_words_with(
     dictionaries: &[Arc<TextDictionary>],
-    models: &[(&str, Option<Arc<RankingModel>>)],
+    models: &[(&str, Models)],
 ) -> Result<(), Error> {
     let cases = parse_word_cases(read_to_string(WORDS)?).map_err(|source| Error::WordCases {
         path: WORDS.into(),
@@ -1484,12 +1714,9 @@ fn check_words_with(
     let check_words_of: Vec<WordCase> = checks.iter().map(|c| c.case.clone()).collect();
     let mut word_runs = Vec::new();
     let mut check_runs = Vec::new();
-    for (label, model) in models {
-        word_runs.push((*label, check_words(&cases, dictionaries, model.as_ref())));
-        check_runs.push((
-            *label,
-            check_words(&check_words_of, dictionaries, model.as_ref()),
-        ));
+    for (label, models) in models {
+        word_runs.push((*label, check_words(&cases, dictionaries, *models)));
+        check_runs.push((*label, check_words(&check_words_of, dictionaries, *models)));
     }
     let word_runs: Vec<(&str, &[WordResult])> =
         word_runs.iter().map(|(l, r)| (*l, r.as_slice())).collect();
